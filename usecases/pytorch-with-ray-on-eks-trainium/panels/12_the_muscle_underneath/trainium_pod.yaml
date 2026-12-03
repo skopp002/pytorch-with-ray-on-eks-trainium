@@ -1,0 +1,43 @@
+# Panel 12 -- Kubernetes just counts aws.amazon.com/neuron (Neuron device plugin).
+# trn2.48xlarge = 16 Trainium2 devices + 16 EFA interfaces. Validate without scheduling:
+#   kubectl create configmap comic-snippets --from-file=device_agnostic_train.py \
+#       --from-file=../../comic/tiny_decoder.py --from-file=../../comic/__init__.py
+#   kubectl apply --dry-run=server -f trainium_pod.yaml
+# (Clusters using the Neuron DRA driver request devices through a
+#  ResourceClaim instead of this extended resource.)
+apiVersion: v1
+kind: Pod
+metadata:
+  name: trn-train-0
+spec:
+  restartPolicy: Never
+  nodeSelector:
+    node.kubernetes.io/instance-type: trn2.48xlarge
+  containers:
+    - name: train
+      image: public.ecr.aws/neuron/torch-neuronx:2.14.0-neuronx-py314-sdk2.33.0-ubuntu26.04
+      workingDir: /workspace/panels/12
+      command: ["torchrun", "--nproc-per-node", "64", "device_agnostic_train.py"]  # one process per NeuronCore (LNC=2)
+      env:
+        - { name: FI_PROVIDER, value: efa }   # Neuron collectives -> EFA (SRD)
+      volumeMounts:
+        - { name: code, mountPath: /workspace }
+      resources:
+        limits:
+          aws.amazon.com/neuron: 16
+          vpc.amazonaws.com/efa: 16
+          hugepages-2Mi: 5120Mi
+          memory: 1500Gi
+        requests:
+          aws.amazon.com/neuron: 16
+          vpc.amazonaws.com/efa: 16
+          hugepages-2Mi: 5120Mi
+          memory: 1500Gi
+  volumes:
+    - name: code
+      configMap:
+        name: comic-snippets
+        items:
+          - { key: device_agnostic_train.py, path: panels/12/device_agnostic_train.py }
+          - { key: tiny_decoder.py, path: comic/tiny_decoder.py }
+          - { key: __init__.py, path: comic/__init__.py }

@@ -1,0 +1,18 @@
+# Panel 7 -- the same training run as a RayJob against the RayCluster above.
+# Upload the code first:  (cd ../.. && zip -r /tmp/comic-snippets.zip comic panels/07_ray_steps_in) && \
+#                         aws s3 cp /tmp/comic-snippets.zip s3://<bucket>/code/
+#   kubectl apply -f rayjob.yaml && kubectl get rayjob support-assistant-ft -w
+apiVersion: ray.io/v1
+kind: RayJob
+metadata:
+  name: support-assistant-ft
+spec:
+  clusterSelector:
+    ray.io/cluster: ray-train              # reuse the long-lived RayCluster
+  entrypoint: >-
+    python panels/07_ray_steps_in/ray_train_fsdp.py --use-gpu --num-workers 16
+    --storage-path s3://<bucket>/ray-results --max-failures 3
+  runtimeEnvYAML: |
+    working_dir: s3://<bucket>/code/comic-snippets.zip
+  submissionMode: K8sJobMode
+  activeDeadlineSeconds: 86400

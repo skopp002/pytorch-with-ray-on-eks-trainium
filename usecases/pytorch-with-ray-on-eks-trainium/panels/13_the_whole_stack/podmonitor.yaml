@@ -1,0 +1,25 @@
+# Panel 13 -- DIY observability on EKS: let kube-prometheus-stack scrape every
+# Ray pod's metrics port (rayStartParams metrics-export-port: "8080", panel 7).
+#   helm install prom prometheus-community/kube-prometheus-stack -n monitoring --create-namespace
+#   kubectl apply -f podmonitor.yaml
+# Import Ray's Grafana dashboards from /tmp/ray/session_latest/metrics/grafana/dashboards
+# on the head pod. (HyperPod's observability add-on does all of this for you: panel 11.)
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: ray-pods
+  namespace: monitoring
+  labels:
+    release: prom                        # matches the kube-prometheus-stack release name
+spec:
+  namespaceSelector:
+    any: true
+  selector:
+    matchLabels:
+      ray.io/is-ray-node: "yes"          # KubeRay labels every head and worker pod
+  podMetricsEndpoints:
+    - port: metrics
+      interval: 15s
+      relabelings:
+        - sourceLabels: [__meta_kubernetes_pod_label_ray_io_cluster]
+          targetLabel: ray_io_cluster    # filter dashboards by Ray cluster

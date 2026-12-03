@@ -1,0 +1,20 @@
+# Panel 4 -- a plain pod. No toleration for
+# node-role.kubernetes.io/control-plane:NoSchedule, so the scheduler (:10259)
+# can only bind it to a worker, whose kubelet (:10250) starts it.
+#   kubectl apply -f worker_pod.yaml && kubectl get pod hello-worker -o wide
+apiVersion: v1
+kind: Pod
+metadata:
+  name: hello-worker
+spec:
+  restartPolicy: Never
+  containers:
+    - name: hello
+      image: public.ecr.aws/docker/library/busybox:1.37
+      command: ["sh", "-c", "echo landed on $NODE_NAME"]
+      env:
+        - name: NODE_NAME
+          valueFrom: { fieldRef: { fieldPath: spec.nodeName } }
+      resources:
+        requests: { cpu: 10m, memory: 16Mi }
+        limits: { cpu: 100m, memory: 32Mi }

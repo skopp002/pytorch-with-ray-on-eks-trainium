@@ -1,0 +1,60 @@
+# Panel 7 -- the Ray cluster "on the k8s pods": 1 head + GPU workers.
+# Head holds control state: GCS :6379, dashboard / job server :8265.
+#   kubectl apply -f raycluster.yaml          (needs the KubeRay operator)
+#   kubectl port-forward svc/ray-train-head-svc 8265:8265
+#   ray job submit --address http://127.0.0.1:8265 --working-dir ../.. -- \
+#     python panels/07_ray_steps_in/ray_train_fsdp.py --use-gpu --num-workers 16 --storage-path s3://<bucket>/ray-results
+apiVersion: ray.io/v1
+kind: RayCluster
+metadata:
+  name: ray-train
+spec:
+  rayVersion: "2.58.0"                     # must match the Ray inside the image
+  headGroupSpec:
+    rayStartParams:
+      dashboard-host: "0.0.0.0"
+      num-gpus: "0"                        # no training on the head
+      metrics-export-port: "8080"          # Prometheus scrape target (panel 13)
+    template:
+      spec:
+        nodeSelector: { role: system }
+        serviceAccountName: ray-s3         # IRSA / Pod Identity role with S3 access for checkpoints
+        containers:
+          - name: ray-head
+            image: public.ecr.aws/deep-learning-containers/ray:train-ml-cuda-v1.1
+            ports:
+              - { containerPort: 6379, name: gcs-server }
+              - { containerPort: 8265, name: dashboard }
+              - { containerPort: 10001, name: client }
+              - { containerPort: 8080, name: metrics }
+            resources:
+              requests: { cpu: "2", memory: 8Gi }
+              limits: { cpu: "3", memory: 12Gi }
+  workerGroupSpecs:
+    - groupName: gpu-workers
+      replicas: 2
+      minReplicas: 2
+      maxReplicas: 2
+      rayStartParams:
+        num-gpus: "8"                      # = nvidia.com/gpu below; Ray Train starts 1 worker per GPU
+        metrics-export-port: "8080"
+      template:
+        spec:
+          nodeSelector: { role: gpu-worker }
+          serviceAccountName: ray-s3
+          containers:
+            - name: ray-worker
+              image: public.ecr.aws/deep-learning-containers/ray:train-ml-cuda-v1.1
+              env:
+                - { name: FI_PROVIDER, value: efa }
+                - { name: NCCL_DEBUG, value: INFO }
+              ports:
+                - { containerPort: 8080, name: metrics }
+              resources:
+                requests: { nvidia.com/gpu: "8", vpc.amazonaws.com/efa: "32", cpu: "180", memory: 1800Gi }
+                limits:   { nvidia.com/gpu: "8", vpc.amazonaws.com/efa: "32", cpu: "180", memory: 1800Gi }
+              volumeMounts:
+                - { name: dshm, mountPath: /dev/shm }
+          volumes:
+            - name: dshm
+              emptyDir: { medium: Memory, sizeLimit: 64Gi }

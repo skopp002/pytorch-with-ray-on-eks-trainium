@@ -1,0 +1,42 @@
+# Panel 12 -- Kubernetes just counts nvidia.com/gpu (NVIDIA device plugin).
+# p5.48xlarge = 8x H100 + 32 EFA interfaces. Validate without scheduling:
+#   kubectl create configmap comic-snippets --from-file=device_agnostic_train.py \
+#       --from-file=../../comic/tiny_decoder.py --from-file=../../comic/__init__.py
+#   kubectl apply --dry-run=server -f gpu_pod.yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: gpu-train-0
+spec:
+  restartPolicy: Never
+  nodeSelector:
+    node.kubernetes.io/instance-type: p5.48xlarge
+  containers:
+    - name: train
+      image: public.ecr.aws/deep-learning-containers/ray:train-ml-cuda-v1.1
+      workingDir: /workspace/panels/12
+      command: ["torchrun", "--nproc-per-node", "8", "device_agnostic_train.py"]
+      env:
+        - { name: FI_PROVIDER, value: efa }   # NCCL -> aws-ofi-nccl -> EFA (SRD)
+        - { name: NCCL_DEBUG, value: INFO }   # log shows "NET/OFI ... efa"
+      volumeMounts:
+        - { name: code, mountPath: /workspace }
+      resources:
+        limits:
+          nvidia.com/gpu: 8
+          vpc.amazonaws.com/efa: 32
+          hugepages-2Mi: 5120Mi
+          memory: 1000Gi
+        requests:
+          nvidia.com/gpu: 8
+          vpc.amazonaws.com/efa: 32
+          hugepages-2Mi: 5120Mi
+          memory: 1000Gi
+  volumes:
+    - name: code
+      configMap:
+        name: comic-snippets
+        items:
+          - { key: device_agnostic_train.py, path: panels/12/device_agnostic_train.py }
+          - { key: tiny_decoder.py, path: comic/tiny_decoder.py }
+          - { key: __init__.py, path: comic/__init__.py }

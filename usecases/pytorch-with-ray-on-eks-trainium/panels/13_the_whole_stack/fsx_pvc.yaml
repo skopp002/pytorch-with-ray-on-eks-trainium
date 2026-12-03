@@ -1,0 +1,15 @@
+# Panel 13 -- infrastructure storage: FSx for Lustre as shared, fast storage
+# for datasets and checkpoints (S3 stays the durable copy).
+# Needs the FSx CSI driver and a StorageClass named fsx-sc:
+#   helm install aws-fsx-csi-driver aws-fsx-csi-driver/aws-fsx-csi-driver -n kube-system
+#   kubectl apply --dry-run=server -f fsx_pvc.yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: fsx-shared
+spec:
+  accessModes: [ReadWriteMany]           # every Ray worker mounts the same volume
+  storageClassName: fsx-sc
+  resources:
+    requests:
+      storage: 1200Gi                    # FSx for Lustre minimum increment
