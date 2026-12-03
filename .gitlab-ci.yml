@@ -19,15 +19,15 @@ connectivity-check:
 # Step 2: AWS credentials via the gitlab.aws.dev AWS Credential Vendor (OIDC is not usable:
 # AWS can't read gitlab.aws.dev/.well-known/openid-configuration). The shared runner's pre_clone
 # step assumes AWS_CREDS_TARGET_ROLE through the jump role and sets up the default AWS profile.
-# Runs only once AWS_CREDS_TARGET_ROLE is set as a CI/CD variable (Settings > CI/CD > Variables).
+# The role ARN is not a secret, so it lives here (as in the BuilderHub example) rather than in a
+# CI/CD variable that "Protect variable" or an environment scope can silently hide.
 aws-credential-vendor-test:
   image:
     name: public.ecr.aws/aws-cli/aws-cli:latest
     entrypoint: [""]
   variables:
+    AWS_CREDS_TARGET_ROLE: arn:aws:iam::146666888814:role/gitlab-ci-agent-bridge
     AWS_DEFAULT_REGION: us-west-2
-  rules:
-    - if: $AWS_CREDS_TARGET_ROLE
   script:
     - aws sts get-caller-identity --query Arn --output text
     - echo "SUCCESS - credential vendor gave this job a session in the target account"
