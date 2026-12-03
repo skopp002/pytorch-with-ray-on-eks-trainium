@@ -15,3 +15,20 @@ connectivity-check:
     - command -v curl >/dev/null || dnf install -y -q curl-minimal python3 >/dev/null 2>&1 || true
     - bash ci/diagnose_connectivity.sh
   timeout: 5m
+
+# Step 2: AWS credentials via the gitlab.aws.dev AWS Credential Vendor (OIDC is not usable:
+# AWS can't read gitlab.aws.dev/.well-known/openid-configuration). The shared runner's pre_clone
+# step assumes AWS_CREDS_TARGET_ROLE through the jump role and sets up the default AWS profile.
+# Runs only once AWS_CREDS_TARGET_ROLE is set as a CI/CD variable (Settings > CI/CD > Variables).
+aws-credential-vendor-test:
+  image:
+    name: public.ecr.aws/aws-cli/aws-cli:latest
+    entrypoint: [""]
+  variables:
+    AWS_DEFAULT_REGION: us-west-2
+  rules:
+    - if: $AWS_CREDS_TARGET_ROLE
+  script:
+    - aws sts get-caller-identity --query Arn --output text
+    - echo "SUCCESS - credential vendor gave this job a session in the target account"
+  timeout: 5m
