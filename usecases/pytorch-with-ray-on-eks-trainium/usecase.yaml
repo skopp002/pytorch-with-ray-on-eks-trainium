@@ -1,6 +1,6 @@
 # Use-case manifest read by the board-driven coding agent (AgentCore Runtime; all LLM calls -> Ergo).
 # An issue labelled `usecase:pytorch-with-ray-on-eks-trainium` with a `panel:` field (01..13, or `notebook`)
-# moved to the board's "Working" column starts a session scoped to this folder.
+# moved to the board's "In Progress" column starts a session scoped to this folder (agentcore/README.md).
 name: pytorch-with-ray-on-eks-trainium
 title: "Who Really Runs Your Training Job? -- PyTorch + Ray on EKS, HyperPod and Trainium"
 source: docs/misc/Ray-EKS-Sagemaker-Comic.pdf     # human reference only: never committed, never sent to the agent

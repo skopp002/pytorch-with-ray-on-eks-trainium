@@ -1,0 +1,17 @@
+version: 0.2
+# Builds the board-agent arm64 image NATIVELY on an ARM_CONTAINER CodeBuild env and pushes to ECR.
+# Source = a zip that agentcore/deploy.sh uploads to S3 (CodeBuild can't clone gitlab.aws.dev).
+# Env from the project: AWS_ACCOUNT_ID, AWS_DEFAULT_REGION, ECR_REPOSITORY_NAME, IMAGE_TAG
+phases:
+  pre_build:
+    commands:
+      - REGISTRY="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_DEFAULT_REGION}.amazonaws.com"
+      - REPO_URI="${REGISTRY}/${ECR_REPOSITORY_NAME}"
+      - aws ecr get-login-password --region "${AWS_DEFAULT_REGION}" | docker login --username AWS --password-stdin "${REGISTRY}"
+  build:
+    commands:
+      - docker build -t "${REPO_URI}:${IMAGE_TAG}" -f agentcore/agent/Dockerfile .
+  post_build:
+    commands:
+      - docker push "${REPO_URI}:${IMAGE_TAG}"
+      - echo "Pushed ${REPO_URI}:${IMAGE_TAG}"

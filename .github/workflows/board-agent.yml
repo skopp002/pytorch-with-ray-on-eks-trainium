@@ -1,0 +1,63 @@
+# Board -> AgentCore coding agent (Claude Code on Amazon Ergo 1.0) -> pull request.
+# GitHub twin of the `board-agent` job in .gitlab-ci.yml: same script (ci/board_poll.py), same runtime.
+#
+# Trigger: an issue labelled "In Progress", or (with GH_PROJECT_TOKEN + PROJECT_NUMBER) an issue whose
+# Projects v2 "Status" is "In Progress". Results: a PR from agent/issue-<n>, labels "Agent Review"/"Agent Failed".
+#
+# Setup (once):
+#   ./agentcore/deploy.sh --account <id> --github-repo <owner>/<repo>   -> creates the OIDC role board-agent-github
+#   Repo variables: AWS_ROLE_ARN, AWS_REGION (us-west-2), AGENT_RUNTIME_ARN, AGENT_JOBS_BUCKET, AGENT_BASE_BRANCH
+#   Optional Projects v2: secret GH_PROJECT_TOKEN (Projects: read), variables PROJECT_OWNER, PROJECT_NUMBER,
+#   PROJECT_OWNER_TYPE (user|organization)
+#   Settings > Actions > General > Workflow permissions: allow GitHub Actions to create pull requests.
+# Note: a PR pushed with GITHUB_TOKEN doesn't start other workflows; re-run checks from the PR if needed.
+name: Board agent (In Progress -> AgentCore)
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  issues:
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: "Run this issue now (optional)"
+        required: false
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+  id-token: write
+
+concurrency:
+  group: board-agent          # one poll at a time, so an issue is never picked up twice
+  cancel-in-progress: false
+
+jobs:
+  board-agent:
+    if: github.event_name != 'issues' || github.event.label.name == 'In Progress'
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION || 'us-west-2' }}
+      - run: python3 -m pip install -q "boto3>=1.40"
+      - name: Run the board agent
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_PROJECT_TOKEN: ${{ secrets.GH_PROJECT_TOKEN }}
+          PROJECT_OWNER: ${{ vars.PROJECT_OWNER }}
+          PROJECT_NUMBER: ${{ vars.PROJECT_NUMBER }}
+          PROJECT_OWNER_TYPE: ${{ vars.PROJECT_OWNER_TYPE }}
+          AGENT_RUNTIME_ARN: ${{ vars.AGENT_RUNTIME_ARN }}
+          AGENT_JOBS_BUCKET: ${{ vars.AGENT_JOBS_BUCKET }}
+          AGENT_BASE_BRANCH: ${{ vars.AGENT_BASE_BRANCH }}
+          AWS_REGION: ${{ vars.AWS_REGION || 'us-west-2' }}
+          ISSUE_NUMBER: ${{ github.event.inputs.issue_number || github.event.issue.number }}
+        run: python3 ci/board_poll.py

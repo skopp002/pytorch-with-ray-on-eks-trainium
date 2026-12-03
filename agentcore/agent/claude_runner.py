@@ -1,0 +1,94 @@
+"""One headless Claude Code session (Claude Agent SDK) against Ergo, guarded.
+
+Adapted from kaushalavardhanam .github/agentcore/agent/claude_runner.py. The difference is that
+inference goes to Ergo through the local LiteLLM proxy (``ergo_proxy``) instead of Claude on
+Bedrock, and writes are scoped by the issue's use case instead of a declared file list.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+from dataclasses import dataclass, field
+from typing import Callable, Dict, List, Optional
+
+import ergo_proxy
+import guard
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class RunResult:
+    ok: bool
+    subtype: str
+    text: str = ""
+    turns: int = 0
+    denied: List[str] = field(default_factory=list)
+    errors: List[str] = field(default_factory=list)
+
+
+class ClaudeRunner:
+    def __init__(self, cwd: str, proxy: "ergo_proxy.ErgoProxy", *, may_write: Callable[[str], bool],
+                 extra_env: Optional[Dict[str, str]] = None) -> None:
+        self.cwd = cwd
+        self.proxy = proxy
+        self.may_write = may_write
+        self.env = {
+            **ergo_proxy.claude_env(proxy.key),
+            **(extra_env or {}),
+            # The CLI's own process needs nothing from AWS (the proxy holds the Bedrock key). The
+            # Bash/python it spawns runs repo code and must not inherit any credentials either.
+            "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "1",
+        }
+
+    def run(self, prompt: str, *, system_append: str, max_turns: int = 60) -> RunResult:
+        self.proxy.ensure()
+        return asyncio.run(self._run(prompt, system_append, max_turns))
+
+    async def _run(self, prompt: str, system_append: str, max_turns: int) -> RunResult:
+        from claude_agent_sdk import ClaudeAgentOptions, HookMatcher, ResultMessage, query
+
+        denied: List[str] = []
+
+        async def pre_tool(input_data, tool_use_id, context):  # noqa: ARG001 - SDK signature
+            reason = guard.check_tool(input_data.get("tool_name", ""), input_data.get("tool_input") or {},
+                                      cwd=self.cwd, may_write=self.may_write)
+            if reason is None:
+                return {}
+            denied.append(f"{input_data.get('tool_name')}: {reason}")
+            logger.info("Denied %s: %s", input_data.get("tool_name"), reason)
+            return {"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                           "permissionDecision": "deny",
+                                           "permissionDecisionReason": reason}}
+
+        for var in ergo_proxy.BYPASS_VARS:      # the SDK merges env over os.environ
+            os.environ.pop(var, None)
+        options = ClaudeAgentOptions(
+            cwd=self.cwd,
+            env=self.env,
+            model=ergo_proxy.MODEL,
+            settings=self.proxy.settings_path,
+            system_prompt={"type": "preset", "preset": "claude_code", "append": system_append},
+            allowed_tools=guard.READ_TOOLS + guard.WRITE_TOOLS,
+            disallowed_tools=guard.BLOCKED_TOOLS,
+            permission_mode="dontAsk",
+            hooks={"PreToolUse": [HookMatcher(hooks=[pre_tool])]},
+            setting_sources=["project"],
+            max_turns=max_turns,
+            stderr=lambda line: logger.debug("claude: %s", line),
+        )
+        final = None
+        async for message in query(prompt=prompt, options=options):
+            if isinstance(message, ResultMessage):
+                final = message
+        if final is None:
+            return RunResult(ok=False, subtype="no_result", denied=denied,
+                             errors=["session ended without a result"])
+        result = RunResult(ok=not final.is_error and final.subtype == "success", subtype=final.subtype,
+                           text=final.result or "", turns=final.num_turns, denied=denied,
+                           errors=list(getattr(final, "errors", None) or []))
+        logger.info("Claude session %s: %s, %d turn(s), %d denied tool call(s)",
+                    final.session_id, result.subtype, result.turns, len(denied))
+        return result
