@@ -1,0 +1,17 @@
+# GitLab CI for this repo.
+# Today: one diagnostic job that decides how the board ("In Progress") -> AgentCore trigger
+# is wired (see ci/diagnose_connectivity.sh). The scheduled board poll is added after it.
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "web"        # "Run pipeline" button
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH =~ /^usecase\//
+
+connectivity-check:
+  image: public.ecr.aws/amazonlinux/amazonlinux:2023   # curl + python3; ignored by shell executors
+  id_tokens:
+    AWS_ID_TOKEN:
+      aud: sts.amazonaws.com
+  script:
+    - command -v curl >/dev/null || dnf install -y -q curl-minimal python3 >/dev/null 2>&1 || true
+    - bash ci/diagnose_connectivity.sh
+  timeout: 5m

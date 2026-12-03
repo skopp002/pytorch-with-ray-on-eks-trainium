@@ -1,0 +1,6 @@
+.venv/
+.local-tools/
+.state/
+__pycache__/
+.pytest_cache/
+.ipynb_checkpoints/

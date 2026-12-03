@@ -1,0 +1,44 @@
+# Use-case manifest read by the board-driven coding agent (AgentCore Runtime; all LLM calls -> Ergo).
+# An issue labelled `usecase:pytorch-with-ray-on-eks-trainium` with a `panel:` field (01..13, or `notebook`)
+# moved to the board's "Working" column starts a session scoped to this folder.
+name: pytorch-with-ray-on-eks-trainium
+title: "Who Really Runs Your Training Job? -- PyTorch + Ray on EKS, HyperPod and Trainium"
+source: docs/misc/Ray-EKS-Sagemaker-Comic.pdf     # human reference only: never committed, never sent to the agent
+output_root: usecases/pytorch-with-ray-on-eks-trainium   # the agent may write ONLY under here
+spec_dir: usecases/pytorch-with-ray-on-eks-trainium/specs  # one spec per panel: the agent's source of truth
+issue_param: panel                                         # issue field -> specs/<panel>-*.md
+scope:                                                     # a panel-07 issue may touch only these
+  per_panel: ["panels/{panel}_*/**", "tests/test_panels.py", "specs/{panel}-*.md"]
+  shared: ["comic/**", "tools/**", "README.md", "emulator-who-really-runs-your-training-job.ipynb",
+           "who-really-runs-your-training-job.ipynb"]
+  never: [".state/**", ".venv/**", "../../docs/misc/**"]
+
+test_env:
+  python: "3.12"
+  requirements: usecases/pytorch-with-ray-on-eks-trainium/requirements.txt
+  setup: ["python -m comic.laptop up"]                    # AWS emulator + 3-node Ray; no AWS account needed
+verify:                                                    # must pass after every change; must not regress
+  - {cmd: "python -m pytest -q tests/test_offline.py", cwd: "usecases/pytorch-with-ray-on-eks-trainium"}
+  - {cmd: "python -m pytest -q tests/test_panels.py",  cwd: "usecases/pytorch-with-ray-on-eks-trainium"}
+  - {cmd: "python -m pytest -q tests/test_realaws_offline.py tests/test_emulator_fidelity.py", cwd: "usecases/pytorch-with-ray-on-eks-trainium"}
+  - {cmd: "python tools/build_notebook.py --execute",  cwd: "usecases/pytorch-with-ray-on-eks-trainium", when: notebook}
+  - {cmd: "python tools/build_real_notebook.py",       cwd: "usecases/pytorch-with-ray-on-eks-trainium", when: notebook}
+  # the agent never runs the real-AWS notebook: it creates billable resources (human-only)
+budget_usd: 15
+max_files_per_subtask: 4
+
+context:                                                   # fetched by the orchestrator, not the model
+  pinned_versions: {python: "3.12", torch: "2.15.0", ray: "2.60.1", kuberay: "1.4.0", moto: "5.2.6",
+                    eks: "1.36", neuron_sdk: "2.33.0"}
+  docs:
+    - aws: "https://docs.aws.amazon.com/eks/latest/userguide/clusters.html"
+    - aws: "https://docs.aws.amazon.com/eks/latest/userguide/node-efa.html"
+    - aws: "https://docs.aws.amazon.com/sagemaker/latest/dg/sagemaker-hyperpod-eks.html"
+    - aws: "https://awsdocs-neuron.readthedocs-hosted.com/en/latest/"
+    - url: "https://docs.ray.io/en/releases-2.60.1/train/user-guides/fault-tolerance.html"
+    - url: "https://docs.ray.io/en/releases-2.60.1/serve/llm/index.html"
+    - url: "https://docs.ray.io/en/releases-2.60.1/cluster/kubernetes/index.html"
+    - url: "https://aws.amazon.com/blogs/machine-learning/introducing-new-ray-capabilities-on-sagemaker-hyperpod/"
+  skills: [aws-containers, aws-iam, aws-observability]
+  glossary: usecases/pytorch-with-ray-on-eks-trainium/context/glossary.md
+  do_not: usecases/pytorch-with-ray-on-eks-trainium/context/anti-patterns.md

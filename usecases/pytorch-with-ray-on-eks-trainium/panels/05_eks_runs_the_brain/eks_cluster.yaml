@@ -1,0 +1,24 @@
+# Panel 5 -- On AWS, EKS runs the brain. You declare only the data plane.
+#   eksctl create cluster -f eks_cluster.yaml --dry-run   # validate, prints the full config
+#   eksctl create cluster -f eks_cluster.yaml             # creates it (billable)
+# There is no control-plane section: API server (>=2 instances) and etcd
+# (3 members across 3 AZs) are run, patched and healed by EKS.
+apiVersion: eksctl.io/v1alpha5
+kind: ClusterConfig
+metadata:
+  name: comic-ray
+  region: us-east-2
+  version: "1.36"
+availabilityZones: [us-east-2a, us-east-2b, us-east-2c]
+managedNodeGroups:                     # "your data plane -- node groups you own"
+  - name: system
+    instanceType: m7i.xlarge
+    desiredCapacity: 1
+    labels: { role: system }           # Ray head lands here (panel 7)
+  - name: gpu-workers
+    instanceType: p5.48xlarge          # 8x H100 (panel 12)
+    desiredCapacity: 2
+    availabilityZones: [us-east-2a]    # one AZ: EFA traffic stays in a placement group
+    efaEnabled: true                   # EFA interfaces + placement group
+    labels: { role: gpu-worker }
+    volumeSize: 500

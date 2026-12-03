@@ -1,0 +1,23 @@
+# Panel 1 -- what "Kubernetes installed" means on bare metal (self-managed).
+# DevOps runs, on the first control-plane host (Linux, containerd installed):
+#   sudo kubeadm init --config kubeadm-init.yaml --upload-certs
+# then `kubeadm join ...` on the other 2 control-plane hosts and every worker.
+# Validate offline on a Linux host:  kubeadm config validate --config kubeadm-init.yaml
+# On AWS you skip all of this: EKS runs the control plane (panel 5).
+apiVersion: kubeadm.k8s.io/v1beta4
+kind: InitConfiguration
+localAPIEndpoint:
+  bindPort: 6443                       # kube-apiserver front door (panel 4)
+nodeRegistration:
+  criSocket: unix:///run/containerd/containerd.sock
+---
+apiVersion: kubeadm.k8s.io/v1beta4
+kind: ClusterConfiguration
+kubernetesVersion: v1.36.0
+controlPlaneEndpoint: "k8s-api.example.internal:6443"   # load balancer over 3 control-plane hosts
+networking:
+  podSubnet: 10.244.0.0/16
+  serviceSubnet: 10.96.0.0/12
+etcd:
+  local:
+    dataDir: /var/lib/etcd             # stacked etcd: one member per control-plane host (3 = quorum of 2)

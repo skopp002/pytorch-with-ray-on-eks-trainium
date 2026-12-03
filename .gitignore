@@ -1,0 +1,5 @@
+# never commit the source material (comic PDF, docs, drafts)
+docs/misc/
+__pycache__/
+*.pyc
+.DS_Store

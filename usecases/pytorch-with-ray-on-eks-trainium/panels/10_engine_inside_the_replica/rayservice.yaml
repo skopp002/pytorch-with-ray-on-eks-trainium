@@ -1,0 +1,64 @@
+# Panel 10 -- the declarative version of serve_llm_engine.py: Ray Serve (proxy,
+# autoscaler, replicas) with vLLM inside each replica, managed by KubeRay.
+#   kubectl apply -f rayservice.yaml
+#   kubectl port-forward svc/support-assistant-serve-svc 8000:8000
+#   curl localhost:8000/v1/chat/completions -H 'content-type: application/json' \
+#     -d '{"model":"support-assistant","messages":[{"role":"user","content":"How do I reset my password?"}]}'
+apiVersion: ray.io/v1
+kind: RayService
+metadata:
+  name: support-assistant
+spec:
+  serveConfigV2: |
+    applications:
+      - name: support-assistant
+        route_prefix: /
+        import_path: ray.serve.llm:build_openai_app
+        args:
+          llm_configs:
+            - model_loading_config:
+                model_id: support-assistant
+                model_source: Qwen/Qwen2.5-0.5B-Instruct   # or s3:// path to your fine-tuned HF weights
+              engine_kwargs:
+                max_model_len: 4096
+                gpu_memory_utilization: 0.90
+                enable_prefix_caching: true                 # reuse KV of the shared system prompt
+                tensor_parallel_size: 1
+              deployment_config:
+                autoscaling_config: { min_replicas: 1, max_replicas: 4, target_ongoing_requests: 32 }
+  rayClusterConfig:
+    rayVersion: "2.58.0"
+    enableInTreeAutoscaling: true          # Ray autoscaler asks KubeRay for worker pods
+    headGroupSpec:
+      rayStartParams:
+        dashboard-host: "0.0.0.0"
+        num-gpus: "0"
+      template:
+        spec:
+          nodeSelector: { role: system }
+          containers:
+            - name: ray-head
+              image: 763104351884.dkr.ecr.us-east-2.amazonaws.com/ray:serve-llm-cuda-v1.0
+              ports:
+                - { containerPort: 6379, name: gcs }
+                - { containerPort: 8265, name: dashboard }
+                - { containerPort: 8000, name: serve }
+              resources:
+                requests: { cpu: "2", memory: 8Gi }
+                limits: { cpu: "3", memory: 12Gi }
+    workerGroupSpecs:
+      - groupName: gpu-workers
+        replicas: 1
+        minReplicas: 1
+        maxReplicas: 4                       # KubeRay adds pods as Serve adds replicas
+        rayStartParams:
+          num-gpus: "1"
+        template:
+          spec:
+            nodeSelector: { role: gpu-worker }
+            containers:
+              - name: ray-worker
+                image: 763104351884.dkr.ecr.us-east-2.amazonaws.com/ray:serve-llm-cuda-v1.0
+                resources:
+                  requests: { nvidia.com/gpu: "1", cpu: "8", memory: 32Gi }
+                  limits:   { nvidia.com/gpu: "1", cpu: "16", memory: 64Gi }
