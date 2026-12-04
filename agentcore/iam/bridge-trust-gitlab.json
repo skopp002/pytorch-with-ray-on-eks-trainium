@@ -1,0 +1,5 @@
+{"Version": "2012-10-17", "Statement": [{
+  "Effect": "Allow", "Principal": {"AWS": "arn:aws:iam::979517299116:role/gitlab-runners-prod"},
+  "Action": ["sts:AssumeRole", "sts:TagSession"],
+  "Condition": {"StringEquals": {"aws:PrincipalTag/GitLab:Group": "{{GITLAB_GROUP}}",
+                                 "aws:PrincipalTag/GitLab:Project": "{{GITLAB_PROJECT}}"}}}]}

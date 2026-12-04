@@ -1,93 +1,84 @@
-# learn-pytorch-ray-eks-with-ergo
+# sample-ergo-solution-builder
 
+What can you build with **Amazon Ergo 1.0**? This repo answers by building things, in two parts:
 
+1. **A board-driven coding agent that runs on Ergo.** Drag an issue to **In Progress**, and a coding agent
+   on Amazon Bedrock AgentCore picks it up, works inside one use case, runs that use case's tests, and opens
+   a merge request (GitLab) or pull request (GitHub). Every LLM call it makes goes to Ergo.
+2. **Use cases**: self-contained, runnable solutions that the agent extends issue by issue.
 
-## Getting started
+> **Disclaimer.** The first use case, [`pytorch-with-ray-on-eks-trainium`](usecases/pytorch-with-ray-on-eks-trainium/),
+> was built with **Claude Opus 5.5** (in Claude Code), **not** by the Ergo agent. That includes its notebooks,
+> scripts, tests and docs. It is the starting point that the Ergo agent extends. Work done by the Ergo agent
+> arrives as merge requests from `agent/issue-<n>` branches and is listed under
+> [Built by the Ergo agent](#built-by-the-ergo-agent).
 
-To make it easy for you to get started with GitLab, here's a list of recommended next steps.
+## Use cases
 
-Already a pro? Just edit this README.md and make it your own. Want to make it easy? [Use the template at the bottom](#editing-this-readme)!
+| Use case | What it is | Built by | Runs on |
+|---|---|---|---|
+| [`pytorch-with-ray-on-eks-trainium`](usecases/pytorch-with-ray-on-eks-trainium/README.md) | *Who Really Runs Your Training Job?*: a 13-panel comic about PyTorch + Ray on EKS, SageMaker HyperPod and Trainium, as two notebooks with a script and a test per panel | Claude Opus 5.5 (see disclaimer) | your laptop (AWS emulator + local 3-node Ray), or your AWS account (real EKS, GPU and Trainium2 nodes) |
 
-## Add your files
+To add a use case, create `usecases/<name>/` with:
+- `usecase.yaml`: which files an issue may change, the verify commands, the issue parameter (for example `panel`);
+- `AGENT.md`: the rules the agent follows in this use case;
+- a `requirements.txt` for its test environment.
 
-* [Create](https://docs.gitlab.com/user/project/repository/web_editor/#create-a-file) or [upload](https://docs.gitlab.com/user/project/repository/web_editor/#upload-a-file) files
-* [Add files using the command line](https://docs.gitlab.com/topics/git/add_files/#add-files-to-a-git-repository) or push an existing Git repository with the following command:
+The agent backend doesn't change. The next image build picks the new use case up.
+
+## Amazon Ergo 1.0 in this repo
+
+| | How |
+|---|---|
+| Model | `global.amazon.ergo-1.0` (cross-Region inference profile) on Amazon Bedrock, region us-west-2 |
+| Path | Claude Code (Claude Agent SDK) → LiteLLM proxy on 127.0.0.1 → Bedrock's OpenAI-compatible **Responses API**, as in the [Ergo sample](https://github.com/aws-samples/amazon-ai-samples/tree/main/Ergo) |
+| Auth | short-term Bedrock API keys, signed locally from the runtime role and renewed every 30 minutes. No long-term key exists |
+| Proof that it's Ergo only | the runtime role may invoke **only** the Ergo inference profiles ([`agentcore/iam/runtime-policy.json`](agentcore/iam/runtime-policy.json)). Every Claude Code model slot points at Ergo, with no fallback model, and `agentcore/agent/tests/test_ergo_env.py` checks both |
+
+## The board agent
 
 ```
-cd existing_repo
-git remote add origin https://gitlab.aws.dev/skoppar/learn-pytorch-ray-eks-with-ergo.git
-git branch -M main
-git push -uf origin main
+issue → "In Progress" ──▶ CI job (GitLab CI / GitHub Actions) ──S3──▶ AgentCore runtime: Claude Code on Ergo
+                                                                         · writes only inside the use case
+MR / PR ◀── push agent/issue-<n> ◀── patch + test results ◀──S3──────── · re-runs the use case's tests
+issue → "Agent Review"
 ```
 
-## Integrate with your tools
+- **Triggers:** [`.gitlab-ci.yml`](.gitlab-ci.yml) (scheduled pipeline, gitlab.aws.dev Credential Vendor) and
+  [`.github/workflows/board-agent.yml`](.github/workflows/board-agent.yml) (Actions + OIDC). Both run the same
+  [`ci/board_poll.py`](ci/board_poll.py).
+- **Guardrails:**
+  - IAM allows Ergo only;
+  - the GitLab/GitHub token never reaches AWS;
+  - writes are limited to the issue's use-case scope;
+  - human-only actions (creating clusters, `aws`, `kubectl`) are refused;
+  - the harness re-runs the tests itself and opens a draft if they fail.
+- **Setup, guardrails and test status:** [`agentcore/README.md`](agentcore/README.md).
 
-* [Set up project integrations](https://gitlab.aws.dev/skoppar/learn-pytorch-ray-eks-with-ergo/-/settings/integrations)
+## Built by the Ergo agent
 
-## Collaborate with your team
+| Issue | Use case | Merge request | Verify | Notes |
+|---|---|---|---|---|
+| *none yet* | | | | first run pending: deploy with `agentcore/deploy.sh`, then move an issue to **In Progress** |
 
-* [Invite team members and collaborators](https://docs.gitlab.com/user/project/members/)
-* [Create a new merge request](https://docs.gitlab.com/user/project/merge_requests/creating_merge_requests/)
-* [Automatically close issues from merge requests](https://docs.gitlab.com/user/project/issues/managing_issues/#closing-issues-automatically)
-* [Enable merge request approvals](https://docs.gitlab.com/user/project/merge_requests/approvals/)
-* [Set auto-merge](https://docs.gitlab.com/user/project/merge_requests/auto_merge/)
+## Layout
 
-## Test and Deploy
+```
+usecases/<name>/          one solution per folder (usecase.yaml + AGENT.md + its code, notebooks, tests)
+agentcore/                the coding agent: runtime code, Dockerfile, IAM policies, deploy.sh
+ci/                       board_poll.py (the CI bridge), connectivity diagnostics, tests
+.gitlab-ci.yml            GitLab triggers        .github/workflows/   GitHub triggers
+```
 
-Use the built-in continuous integration in GitLab.
+## Quick start
 
-* [Get started with GitLab CI/CD](https://docs.gitlab.com/ci/quick_start/)
-* [Analyze your code for known vulnerabilities with Static Application Security Testing (SAST)](https://docs.gitlab.com/user/application_security/sast/)
-* [Deploy to Kubernetes, Amazon EC2, or Amazon ECS using Auto Deploy](https://docs.gitlab.com/topics/autodevops/requirements/)
-* [Use pull-based deployments for improved Kubernetes management](https://docs.gitlab.com/user/clusters/agent/)
-* [Set up protected environments](https://docs.gitlab.com/ci/environments/protected_environments/)
+```bash
+# Try the first use case on your laptop (no AWS account needed)
+cd usecases/pytorch-with-ray-on-eks-trainium && cat README.md
 
-***
+# Board-agent offline tests (needs pytest, PyYAML, boto3)
+python -m pytest -q agentcore/agent/tests ci/tests
 
-# Editing this README
-
-When you're ready to make this README your own, just edit this file and use the handy template below (or feel free to structure it however you want - this is just a starting point!). Thanks to [makeareadme.com](https://www.makeareadme.com/) for this template.
-
-## Suggestions for a good README
-
-Every project is different, so consider which of these sections apply to yours. The sections used in the template are suggestions for most open source projects. Also keep in mind that while a README can be too long and detailed, too long is better than too short. If you think your README is too long, consider utilizing another form of documentation rather than cutting out information.
-
-## Name
-Choose a self-explaining name for your project.
-
-## Description
-Let people know what your project can do specifically. Provide context and add a link to any reference visitors might be unfamiliar with. A list of Features or a Background subsection can also be added here. If there are alternatives to your project, this is a good place to list differentiating factors.
-
-## Badges
-On some READMEs, you may see small images that convey metadata, such as whether or not all the tests are passing for the project. You can use Shields to add some to your README. Many services also have instructions for adding a badge.
-
-## Visuals
-Depending on what you are making, it can be a good idea to include screenshots or even a video (you'll frequently see GIFs rather than actual videos). Tools like ttygif can help, but check out Asciinema for a more sophisticated method.
-
-## Installation
-Within a particular ecosystem, there may be a common way of installing things, such as using Yarn, NuGet, or Homebrew. However, consider the possibility that whoever is reading your README is a novice and would like more guidance. Listing specific steps helps remove ambiguity and gets people to using your project as quickly as possible. If it only runs in a specific context like a particular programming language version or operating system or has dependencies that have to be installed manually, also add a Requirements subsection.
-
-## Usage
-Use examples liberally, and show the expected output if you can. It's helpful to have inline the smallest example of usage that you can demonstrate, while providing links to more sophisticated examples if they are too long to reasonably include in the README.
-
-## Support
-Tell people where they can go to for help. It can be any combination of an issue tracker, a chat room, an email address, etc.
-
-## Roadmap
-If you have ideas for releases in the future, it is a good idea to list them in the README.
-
-## Contributing
-State if you are open to contributions and what your requirements are for accepting them.
-
-For people who want to make changes to your project, it's helpful to have some documentation on how to get started. Perhaps there is a script that they should run or some environment variables that they need to set. Make these steps explicit. These instructions could also be useful to your future self.
-
-You can also document commands to lint the code or run tests. These steps help to ensure high code quality and reduce the likelihood that the changes inadvertently break something. Having instructions for running tests is especially helpful if it requires external setup, such as starting a Selenium server for testing in a browser.
-
-## Authors and acknowledgment
-Show your appreciation to those who have contributed to the project.
-
-## License
-For open source projects, say how it is licensed.
-
-## Project status
-If you have run out of energy or time for your project, put a note at the top of the README saying that development has slowed down or stopped completely. Someone may choose to fork your project or volunteer to step in as a maintainer or owner, allowing your project to keep going. You can also make an explicit request for maintainers.
+# Preview the agent's AWS deployment (read-only), then deploy
+./agentcore/deploy.sh --account <id> --plan
+```

@@ -1,0 +1,8 @@
+# Board-agent runtime (AgentCore, linux/arm64). The use case's own test deps go in a separate
+# venv per use case (/opt/testenv/<name>, see Dockerfile), so pins can't collide.
+claude-agent-sdk==0.2.189          # bundles the Claude Code CLI; driven headless against Ergo
+bedrock-agentcore==1.30.0          # serves /invocations + /ping on :8080, async-task HealthyBusy
+litellm[proxy]==1.108.1            # the Ergo sample's proxy version: Anthropic Messages -> Bedrock Responses API
+aws-bedrock-token-generator==1.1.0 # short-term Bedrock API keys from the runtime role (local signing)
+boto3>=1.40
+PyYAML>=6.0

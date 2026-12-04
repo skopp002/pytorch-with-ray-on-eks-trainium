@@ -1,0 +1,19 @@
+# Offline tests of the board agent (bridge + runtime code). GitHub twin of `agent-unit-tests` in .gitlab-ci.yml.
+name: Board agent unit tests
+on:
+  push:
+    paths: ["agentcore/**", "ci/**", ".github/**", ".gitlab-ci.yml"]
+  pull_request:
+    paths: ["agentcore/**", "ci/**", ".github/**", ".gitlab-ci.yml"]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -q pytest PyYAML boto3
+      - run: python -m pytest -q agentcore/agent/tests ci/tests

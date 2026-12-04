@@ -1,0 +1,164 @@
+#!/usr/bin/env bash
+# Deploy the board agent's AWS side (idempotent; safe to re-run after a code change).
+#
+#   ./agentcore/deploy.sh --account 146666888814 [--region us-west-2] [--bridge-role gitlab-ci-agent-bridge]
+#                         [--github-repo owner/name] [--plan]
+#
+# Creates or updates, all named "$NAME" (board-agent):
+#   S3   $NAME-jobs-<account>-<region>   job hand-off (agent-jobs/*, expires after 14 days) + build/ source zip
+#   ECR  $NAME                           the runtime image
+#   IAM  $NAME-runtime                   runtime role: Ergo only, its S3 prefix, logs, ECR pull, stop own session
+#   IAM  $NAME-codebuild                 builds the arm64 image from the S3 source zip (no local docker)
+#   CodeBuild $NAME-image                ARM_CONTAINER, privileged
+#   AgentCore runtime board_agent        PUBLIC network, env JOBS_BUCKET / ERGO_*
+# and adds an inline policy "board-agent-bridge" to the CI role (GitLab credential-vendor role, or the
+# GitHub OIDC role from --github-repo): InvokeAgentRuntime on that one runtime + the agent-jobs/ prefix.
+#
+# Needs: aws CLI v2, python3, zip, and credentials for --account (e.g. `aws sso login`).
+# --plan prints what it would do and changes nothing.
+set -euo pipefail
+
+ACCOUNT="" REGION="us-west-2" BRIDGE_ROLE="gitlab-ci-agent-bridge" GITHUB_REPO="" PLAN=0
+NAME="board-agent" RUNTIME_NAME="board_agent"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --account) ACCOUNT="$2"; shift 2;;
+    --region) REGION="$2"; shift 2;;
+    --bridge-role) BRIDGE_ROLE="$2"; shift 2;;
+    --github-repo) GITHUB_REPO="$2"; shift 2;;
+    --plan) PLAN=1; shift;;
+    *) echo "unknown argument $1" >&2; exit 2;;
+  esac
+done
+[[ "$ACCOUNT" =~ ^[0-9]{12}$ ]] || { echo "usage: $0 --account <12-digit id> [--region r] [--plan]" >&2; exit 2; }
+
+HERE="$(cd "$(dirname "$0")" && pwd)"; ROOT="$(cd "$HERE/.." && pwd)"
+BUCKET="$NAME-jobs-$ACCOUNT-$REGION"
+ECR_REPO="$NAME"
+export AWS_REGION="$REGION" AWS_DEFAULT_REGION="$REGION" AWS_PAGER=""
+
+ME=$(aws sts get-caller-identity --query Account --output text)
+[[ "$ME" == "$ACCOUNT" ]] || { echo "Your credentials are for account $ME, not $ACCOUNT. Stopping." >&2; exit 1; }
+
+render() {  # render <template> -> stdout, replacing {{VAR}} with the shell variable VAR
+  python3 - "$1" <<'PY'
+import os, re, sys
+text = open(sys.argv[1]).read()
+print(re.sub(r"\{\{([A-Z_]+)\}\}", lambda m: os.environ[m.group(1)], text))
+PY
+}
+export ACCOUNT REGION BUCKET ECR_REPO NAME RUNTIME_NAME GITHUB_REPO
+do_() { if [[ $PLAN == 1 ]]; then echo "   [plan] $*" >&2; else "$@"; fi; }
+TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
+
+echo "== account $ACCOUNT, region $REGION$( [[ $PLAN == 1 ]] && echo ' (PLAN ONLY: nothing is changed)')"
+
+echo "== 1. S3 bucket $BUCKET"
+if aws s3api head-bucket --bucket "$BUCKET" 2>/dev/null; then echo "   exists"; else
+  if [[ "$REGION" == us-east-1 ]]; then do_ aws s3api create-bucket --bucket "$BUCKET" >/dev/null
+  else do_ aws s3api create-bucket --bucket "$BUCKET" --create-bucket-configuration "LocationConstraint=$REGION" >/dev/null; fi
+fi
+do_ aws s3api put-public-access-block --bucket "$BUCKET" --public-access-block-configuration \
+  BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
+do_ aws s3api put-bucket-lifecycle-configuration --bucket "$BUCKET" --lifecycle-configuration \
+  '{"Rules":[{"ID":"expire-jobs","Status":"Enabled","Filter":{"Prefix":"agent-jobs/"},"Expiration":{"Days":14}},
+             {"ID":"expire-build","Status":"Enabled","Filter":{"Prefix":"build/"},"Expiration":{"Days":30}}]}'
+
+echo "== 2. ECR repository $ECR_REPO"
+aws ecr describe-repositories --repository-names "$ECR_REPO" >/dev/null 2>&1 && echo "   exists" || \
+  do_ aws ecr create-repository --repository-name "$ECR_REPO" --image-scanning-configuration scanOnPush=true >/dev/null
+
+ensure_role() {  # ensure_role <name> <trust-template> <policy-name> <policy-template>
+  render "$HERE/iam/$2" > "$TMP/trust.json"; render "$HERE/iam/$4" > "$TMP/policy.json"
+  if aws iam get-role --role-name "$1" >/dev/null 2>&1; then
+    do_ aws iam update-assume-role-policy --role-name "$1" --policy-document "file://$TMP/trust.json"
+  else
+    do_ aws iam create-role --role-name "$1" --assume-role-policy-document "file://$TMP/trust.json" >/dev/null
+  fi
+  do_ aws iam put-role-policy --role-name "$1" --policy-name "$3" --policy-document "file://$TMP/policy.json"
+}
+echo "== 3. IAM roles $NAME-runtime, $NAME-codebuild"
+ensure_role "$NAME-runtime" runtime-trust.json "$NAME-runtime" runtime-policy.json
+ensure_role "$NAME-codebuild" codebuild-trust.json "$NAME-codebuild" codebuild-policy.json
+RUNTIME_ROLE_ARN="arn:aws:iam::$ACCOUNT:role/$NAME-runtime"
+[[ $PLAN == 1 ]] || sleep 10   # IAM propagation before CodeBuild/AgentCore assume the new roles
+
+echo "== 4. CodeBuild project $NAME-image"
+PROJECT_ENV=$(python3 -c 'import json,os; print(json.dumps({"type":"ARM_CONTAINER","computeType":"BUILD_GENERAL1_LARGE",
+ "image":"aws/codebuild/amazonlinux2-aarch64-standard:3.0","privilegedMode":True,"environmentVariables":[
+ {"name":"AWS_ACCOUNT_ID","value":os.environ["ACCOUNT"]},{"name":"ECR_REPOSITORY_NAME","value":os.environ["ECR_REPO"]},
+ {"name":"IMAGE_TAG","value":"latest"}]}))')
+SOURCE="{\"type\":\"S3\",\"location\":\"$BUCKET/build/source.zip\",\"buildspec\":\"agentcore/codebuild/buildspec.yml\"}"
+if aws codebuild batch-get-projects --names "$NAME-image" --query 'projects[0].name' --output text | grep -q "$NAME-image"; then
+  do_ aws codebuild update-project --name "$NAME-image" --source "$SOURCE" --environment "$PROJECT_ENV" \
+    --service-role "arn:aws:iam::$ACCOUNT:role/$NAME-codebuild" --timeout-in-minutes 60 >/dev/null
+else
+  do_ aws codebuild create-project --name "$NAME-image" --source "$SOURCE" --artifacts type=NO_ARTIFACTS \
+    --environment "$PROJECT_ENV" --service-role "arn:aws:iam::$ACCOUNT:role/$NAME-codebuild" --timeout-in-minutes 60 >/dev/null
+fi
+
+echo "== 5. Build the image from this working tree (agentcore/ + usecases/*/requirements.txt)"
+( cd "$ROOT" && zip -qr "$TMP/source.zip" agentcore -x '*/__pycache__/*' '*/.pytest_cache/*' \
+    && find usecases -maxdepth 2 -name requirements.txt -print | zip -q "$TMP/source.zip" -@ )
+do_ aws s3 cp --quiet "$TMP/source.zip" "s3://$BUCKET/build/source.zip"
+if [[ $PLAN == 1 ]]; then echo "   [plan] aws codebuild start-build --project-name $NAME-image"; IMAGE="<digest after build>"; else
+  BUILD=$(aws codebuild start-build --project-name "$NAME-image" --query build.id --output text)
+  echo "   $BUILD (10-20 min: torch + ray for the use-case test env)"
+  while STATUS=$(aws codebuild batch-get-builds --ids "$BUILD" --query 'builds[0].buildStatus' --output text) \
+        && [[ "$STATUS" == IN_PROGRESS ]]; do sleep 20; done
+  [[ "$STATUS" == SUCCEEDED ]] || { echo "!! build $STATUS: $(aws codebuild batch-get-builds --ids "$BUILD" \
+      --query 'builds[0].logs.deepLink' --output text)" >&2; exit 1; }
+  DIGEST=$(aws ecr describe-images --repository-name "$ECR_REPO" --image-ids imageTag=latest \
+           --query 'imageDetails[0].imageDigest' --output text)
+  IMAGE="$ACCOUNT.dkr.ecr.$REGION.amazonaws.com/$ECR_REPO@$DIGEST"
+fi
+echo "   image $IMAGE"
+
+echo "== 6. AgentCore runtime $RUNTIME_NAME"
+runtime_id() {  # the id of $RUNTIME_NAME, or empty. (--query --output text runs per page: don't.)
+  aws bedrock-agentcore-control list-agent-runtimes --output json | python3 -c \
+    'import json,os,sys; print(next((r["agentRuntimeId"] for r in json.load(sys.stdin).get("agentRuntimes", [])
+      if r["agentRuntimeName"] == os.environ["RUNTIME_NAME"]), ""))'
+}
+ARTIFACT="{\"containerConfiguration\":{\"containerUri\":\"$IMAGE\"}}"
+ENVVARS="{\"JOBS_BUCKET\":\"$BUCKET\",\"ERGO_REGION\":\"$REGION\",\"ERGO_MODEL_ID\":\"global.amazon.ergo-1.0\",\"LOG_LEVEL\":\"INFO\"}"
+LIFE='{"idleRuntimeSessionTimeout":900,"maxLifetime":28800}'
+RID=$(runtime_id)
+if [[ -z "$RID" ]]; then
+  do_ aws bedrock-agentcore-control create-agent-runtime --agent-runtime-name "$RUNTIME_NAME" \
+    --description "Board agent: Claude Code on Amazon Ergo 1.0; issues in In Progress -> MR/PR" \
+    --agent-runtime-artifact "$ARTIFACT" --role-arn "$RUNTIME_ROLE_ARN" --network-configuration networkMode=PUBLIC \
+    --lifecycle-configuration "$LIFE" --environment-variables "$ENVVARS" >/dev/null
+  RID=$(runtime_id)
+else
+  do_ aws bedrock-agentcore-control update-agent-runtime --agent-runtime-id "$RID" \
+    --agent-runtime-artifact "$ARTIFACT" --role-arn "$RUNTIME_ROLE_ARN" --network-configuration networkMode=PUBLIC \
+    --lifecycle-configuration "$LIFE" --environment-variables "$ENVVARS" >/dev/null
+fi
+RUNTIME_ARN="arn:aws:bedrock-agentcore:$REGION:$ACCOUNT:runtime/${RID:-<id after create>}"
+echo "   $RUNTIME_ARN"
+
+echo "== 7. CI role permissions (inline policy board-agent-bridge)"
+export RUNTIME_ARN
+render "$HERE/iam/bridge-policy.json" > "$TMP/bridge.json"
+if [[ -n "$GITHUB_REPO" ]]; then
+  BRIDGE_ROLE="$NAME-github"
+  aws iam get-open-id-connect-provider --open-id-connect-provider-arn \
+    "arn:aws:iam::$ACCOUNT:oidc-provider/token.actions.githubusercontent.com" >/dev/null 2>&1 || \
+    do_ aws iam create-open-id-connect-provider --url https://token.actions.githubusercontent.com --client-id-list sts.amazonaws.com >/dev/null
+  ensure_role "$BRIDGE_ROLE" bridge-trust-github.json board-agent-bridge bridge-policy.json
+elif aws iam get-role --role-name "$BRIDGE_ROLE" >/dev/null 2>&1; then
+  do_ aws iam put-role-policy --role-name "$BRIDGE_ROLE" --policy-name board-agent-bridge --policy-document "file://$TMP/bridge.json"
+else
+  echo "   role $BRIDGE_ROLE not found: create it first (see agentcore/README.md, 'GitLab credential vendor')" >&2
+fi
+
+cat <<EOF
+
+== Done. Set these CI/CD variables (not secret; leave "Protect variable" unticked):
+   AGENT_RUNTIME_ARN = $RUNTIME_ARN
+   AGENT_JOBS_BUCKET = $BUCKET
+   AGENT_BASE_BRANCH = <branch the agent starts from, e.g. main>
+   GitLab: also GITLAB_AGENT_TOKEN (masked) and a pipeline schedule; see agentcore/README.md
+EOF
+[[ -z "$GITHUB_REPO" ]] || echo "   GitHub: repo variables of the same names + AWS_ROLE_ARN=arn:aws:iam::$ACCOUNT:role/$BRIDGE_ROLE"

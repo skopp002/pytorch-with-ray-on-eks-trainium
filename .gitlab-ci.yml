@@ -1,17 +1,72 @@
-# GitLab CI for this repo.
-# Today: one diagnostic job that decides how the board ("In Progress") -> AgentCore trigger
-# is wired (see ci/diagnose_connectivity.sh). The scheduled board poll is added after it.
+# GitLab CI for this repo. The GitHub equivalent is .github/workflows/ (same scripts).
+#
+#   board-agent        scheduled: issues in "In Progress" -> AgentCore coding agent (Ergo) -> MR
+#   agent-unit-tests   offline tests of the bridge + agent code, on every push to usecase/ and agent/ branches
+#   connectivity-check / aws-credential-vendor-test   one-off diagnostics; run them from "Run pipeline"
+#                      with DIAGNOSE=1
+#
+# AWS credentials come from the gitlab.aws.dev AWS Credential Vendor (shared runners' pre_clone step),
+# https://docs.hub.amazon.dev/gitlab/user-guide/howto/vending-aws-credentials
+# OIDC to AWS is NOT usable here: AWS can't read gitlab.aws.dev/.well-known/openid-configuration.
+#
+# CI/CD variables (Settings > CI/CD > Variables; untick "Protect variable"):
+#   AGENT_RUNTIME_ARN, AGENT_JOBS_BUCKET   from agentcore/deploy.sh
+#   AGENT_BASE_BRANCH                      branch the agent starts from (default: the default branch)
+#   GITLAB_AGENT_TOKEN  (masked)           project access token: Developer, api + write_repository
+
+variables:
+  AWS_CREDS_TARGET_ROLE: arn:aws:iam::146666888814:role/gitlab-ci-agent-bridge
+  AWS_DEFAULT_REGION: us-west-2
+  AWS_REGION: us-west-2
+
 workflow:
   rules:
-    - if: $CI_PIPELINE_SOURCE == "web"        # "Run pipeline" button
-    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH =~ /^usecase\//
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+    - if: $CI_PIPELINE_SOURCE == "web"
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH =~ /^(usecase|agent)\//
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+
+board-agent:
+  image: public.ecr.aws/docker/library/python:3.12-bookworm   # has git
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule" && $BOARD_AGENT == "1"
+    - if: $CI_PIPELINE_SOURCE == "web" && ($BOARD_AGENT == "1" || $ISSUE_NUMBER)
+  resource_group: board-agent        # one poll at a time, so an issue is never picked up twice
+  variables:
+    GIT_DEPTH: "0"
+  script:
+    - pip install -q "boto3>=1.40"
+    - python3 ci/board_poll.py
+  timeout: 100m
+
+agent-unit-tests:
+  image: public.ecr.aws/docker/library/python:3.12-bookworm
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "push" || $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: [agentcore/**/*, ci/**/*, .gitlab-ci.yml, .github/**/*]
+  script:
+    - pip install -q pytest PyYAML boto3
+    - python3 -m pytest -q agentcore/agent/tests ci/tests
 
 connectivity-check:
-  image: public.ecr.aws/amazonlinux/amazonlinux:2023   # curl + python3; ignored by shell executors
+  image: public.ecr.aws/amazonlinux/amazonlinux:2023
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "web" && $DIAGNOSE == "1"
   id_tokens:
     AWS_ID_TOKEN:
       aud: sts.amazonaws.com
   script:
     - command -v curl >/dev/null || dnf install -y -q curl-minimal python3 >/dev/null 2>&1 || true
     - bash ci/diagnose_connectivity.sh
+  timeout: 5m
+
+aws-credential-vendor-test:
+  image:
+    name: public.ecr.aws/aws-cli/aws-cli:latest
+    entrypoint: [""]
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "web" && $DIAGNOSE == "1"
+  script:
+    - aws sts get-caller-identity --query Arn --output text
+    - echo "SUCCESS - credential vendor gave this job a session in the target account"
   timeout: 5m
