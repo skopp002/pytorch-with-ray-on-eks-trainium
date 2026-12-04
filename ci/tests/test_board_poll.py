@@ -18,6 +18,18 @@ def origin_git(origin, *args):
     return subprocess.run(["git", "--git-dir", str(origin), *args], capture_output=True, text=True).stdout
 
 
+BRIDGE_VARS = ("AGENT_RUNTIME_ARN", "REVIEWER_RUNTIME_ARN", "AGENT_JOBS_BUCKET", "AUTO_MERGE", "AGENT_FIX_USERS",
+               "AGENT_BASE_BRANCH", "REVIEW_ROUNDS", "ISSUE_NUMBER", "AGENT_MAX_ISSUES", "AGENT_MAX_JOBS", "AGENT_WAIT_MINUTES", "SCOREBOARD")
+
+
+@pytest.fixture(autouse=True)
+def bridge_env(monkeypatch):
+    """Every test sees the same bridge settings, whatever the CI runner's project variables are."""
+    for var in BRIDGE_VARS:
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("AGENT_RUNTIME_ARN", "arn:coder")
+
+
 @pytest.fixture
 def repo(tmp_path, monkeypatch):
     origin, work = tmp_path / "origin.git", tmp_path / "work"
@@ -28,8 +40,6 @@ def repo(tmp_path, monkeypatch):
     sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init", cwd=work)
     sh("git", "push", "-q", "origin", "HEAD:main", cwd=work)
     monkeypatch.chdir(work)
-    for var in ("REVIEWER_RUNTIME_ARN", "AUTO_MERGE", "AGENT_FIX_USERS"):
-        monkeypatch.delenv(var, raising=False)
     return origin, work
 
 
@@ -376,7 +386,7 @@ def test_review_changes_go_back_to_ergo_then_merge(repo, monkeypatch):
     aws = FakeAws(patch("a.txt", "one", "two"), patch("t.txt", None, "test"), reviews=[CHANGES, APPROVE])
     board_poll.run_issue(scm, ISSUE, aws)
     assert [j["mode"] for j in aws.jobs] == ["issue", "review", "fix", "review"]
-    assert "no test" in aws.jobs[2]["fix_request"] and aws.invoked[2]["arn"] == ""   # the fix ran on Ergo
+    assert "no test" in aws.jobs[2]["fix_request"] and aws.invoked[2]["arn"] == "arn:coder"   # the fix ran on Ergo
     assert scm.merged and scm.merged[0][1] == origin_git(origin, "rev-parse", "agent/3-demo-app").strip()
 
 
