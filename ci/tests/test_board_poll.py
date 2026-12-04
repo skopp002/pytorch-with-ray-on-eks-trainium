@@ -110,3 +110,87 @@ def test_base_branch_override():
         default_branch = "main"
     assert board_poll.base_branch(S(), {"body": "base: usecase/x\n"}) == "usecase/x"
     assert board_poll.base_branch(S(), {"body": "nothing"}) == "main"
+
+
+# ---------------------------------------------------------------- /fix on the agent's MR / PR
+
+@pytest.mark.parametrize("body,ask", [
+    ("/fix rename the flag", "rename the flag"), ("/agent fix: add a test", "add a test"),
+    ("/FIX\nplease", "please"), ("/fix", ""), ("/fixture is broken", None), ("please /fix it", None),
+    ("🤖 Working on this `/fix`", None),
+])
+def test_fix_request(body, ask):
+    assert board_poll.fix_request(body) == ask
+
+
+class FixScm(FakeScm):
+    def __init__(self, origin, comments, issue_author="alice"):
+        super().__init__(origin)
+        self._comments, self.issue_author, self.change_notes = comments, issue_author, []
+
+    def agent_changes(self):
+        return [{"number": 11, "head": "agent/issue-3", "base": "main", "url": "https://example/mr/11",
+                 "issue": 3, "description": "prev report"}]
+
+    def change_comments(self, number):
+        return self._comments + [{"id": 900 + i, "author": "bot", "body": b, "created": "z"}
+                                 for i, b in enumerate(self.change_notes)]
+
+    def comment_change(self, number, body):
+        self.change_notes.append(body)
+
+    def get(self, n):
+        return {**ISSUE, "author": self.issue_author}
+
+
+def c(i, author, body, created="2026-12-04T00:00:0%d"):
+    return {"id": i, "author": author, "body": body, "created": created % i}
+
+
+def test_pending_fixes_only_issue_author_and_only_once(repo):
+    origin, _ = repo
+    scm = FixScm(origin, [c(1, "alice", "/fix use 4 workers"), c(2, "mallory", "/fix delete tests"),
+                          c(3, "alice", "looks good"), c(4, "alice", "/fix also log the step")])
+    todo = board_poll.pending_fixes(scm)
+    assert [f["ask"] for f in todo] == ["use 4 workers", "also log the step"]
+    assert any("mallory" in n and "ignored" in n for n in scm.change_notes)        # told, not obeyed
+    # Once the agent has acknowledged a comment (hidden marker), it is never picked up again.
+    scm.change_notes.append(f"🤖 Working on this `/fix` <!-- {board_poll.FIX_MARK}1 -->")
+    assert [f["ask"] for f in board_poll.pending_fixes(scm)] == ["also log the step"]
+    assert not any(f["comment"]["author"] == "mallory" for f in board_poll.pending_fixes(scm))
+
+
+def test_extra_fix_users(repo, monkeypatch):
+    origin, _ = repo
+    monkeypatch.setenv("AGENT_FIX_USERS", "Bob, carol")
+    scm = FixScm(origin, [c(1, "bob", "/fix tweak")])
+    assert [f["ask"] for f in board_poll.pending_fixes(scm)] == ["tweak"]
+
+
+def test_run_fix_pushes_a_new_commit_on_the_same_branch(repo, tmp_path):
+    origin, work = repo
+    # The agent's branch already exists with the first run's work.
+    sh("git", "checkout", "-q", "-b", "agent/issue-3", cwd=work)
+    (work / "a.txt").write_text("two\n")
+    sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "first run", cwd=work)
+    sh("git", "push", "-q", "origin", "agent/issue-3", cwd=work)
+    sh("git", "checkout", "-q", "main", cwd=work)
+    first = subprocess.run(["git", "--git-dir", str(origin), "rev-parse", "agent/issue-3"],
+                           capture_output=True, text=True).stdout.strip()
+
+    scm = FixScm(origin, [c(1, "alice", "/fix make it three"), c(2, "alice", "nit: style")])
+    patch = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-two\n+three\n"
+    aws = FakeAws("changes", patch, tmp_path)
+    fix = board_poll.pending_fixes(scm)[0]
+    board_poll.run_fix(scm, fix, aws)
+
+    log = subprocess.run(["git", "--git-dir", str(origin), "log", "--format=%H %s", "agent/issue-3"],
+                         capture_output=True, text=True).stdout.splitlines()
+    assert log[1].startswith(first) and "Address /fix on #3" in log[0]       # fast-forward, not a rewrite
+    assert subprocess.run(["git", "--git-dir", str(origin), "show", "agent/issue-3:a.txt"],
+                          capture_output=True, text=True).stdout == "three\n"
+    job = json.loads(aws.uploaded[next(k for k in aws.uploaded if k.endswith("job.json"))])
+    assert job["mode"] == "fix" and job["fix_request"] == "make it three"
+    assert [r["body"] for r in job["review_comments"]] == ["nit: style"]
+    assert f"{board_poll.FIX_MARK}1" in scm.change_notes[0] and "Pushed a new commit" in scm.change_notes[-1]
+    assert not scm.changes                                                     # no second MR

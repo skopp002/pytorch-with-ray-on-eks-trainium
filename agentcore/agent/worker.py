@@ -34,7 +34,8 @@ VERIFY_TIMEOUT = int(os.environ.get("AGENT_VERIFY_TIMEOUT", "1800"))
 SETUP_TIMEOUT = int(os.environ.get("AGENT_SETUP_TIMEOUT", "600"))
 TAIL = 3000
 
-SYSTEM_RULES = """You are a coding agent working on ONE GitLab issue, unattended, in a fresh checkout.
+SYSTEM_RULES = """You are a coding agent working on ONE issue (or a /fix request on your own merge request),
+unattended, in a fresh checkout.
 - Make the smallest complete change that resolves the issue. Stay inside the use-case scope given
   below. Edits outside it are refused, and you should name them in your summary instead.
 - Run the use case's tests yourself (python -m pytest ...) before you finish. The harness runs the
@@ -105,11 +106,21 @@ def build_prompt(job: Dict[str, Any], uc: "usecase.UseCase") -> str:
     never = "\n".join(f"  - {g}" for g in uc.never)
     checks = "\n".join(f"  - (cd {v.get('cwd', '.')} && {v['cmd']})" for v in usecase.verify_commands(uc))
     param = f"{uc.manifest.get('issue_param')}: {uc.param}\n" if uc.param else ""
-    return (f"GitLab issue #{job['issue_iid']}: {job['title']}\n{job.get('web_url', '')}\n\n"
-            f"{job.get('body') or '(no description)'}\n\n---\n"
-            f"Use case: {uc.name} ({uc.root})\n{param}"
-            f"You may create or edit files matching:\n{scope}\nNever touch:\n{never}\n"
-            f"Verify commands the harness will run afterwards:\n{checks or '  (none)'}\n")
+    footer = (f"---\nUse case: {uc.name} ({uc.root})\n{param}"
+              f"You may create or edit files matching:\n{scope}\nNever touch:\n{never}\n"
+              f"Verify commands the harness will run afterwards:\n{checks or '  (none)'}\n")
+    issue = (f"Issue #{job['issue_iid']}: {job['title']}\n\n{job.get('body') or '(no description)'}\n\n")
+    if job.get("mode") == "fix":
+        thread = "\n".join(f"- {c['author']}{' on ' + c['path'] if c.get('path') else ''}: {c['body']}"
+                           for c in job.get("review_comments") or []) or "(none)"
+        return ("FOLLOW-UP on your own merge request. This checkout is its branch: your earlier work for the "
+                "issue is already here. Keep it, and change only what the request below asks for.\n\n"
+                f"Requested by {job.get('fix_author', 'the issue author')} ({job.get('web_url', '')}):\n"
+                f">>> {job['fix_request'] or '(no details: re-check the review comments and failing verify output)'}\n\n"
+                f"Earlier review comments on the merge request:\n{thread}\n\n"
+                f"The merge request description (the previous run's report):\n{job.get('change_description') or '(none)'}\n\n"
+                f"Original {issue}{footer}")
+    return f"{issue}{job.get('web_url', '')}\n\n{footer}"
 
 
 def run(job: Dict[str, Any], *, fetch: Callable[[str, str], None], put: Callable[[str, str], None],

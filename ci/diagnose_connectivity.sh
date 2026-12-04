@@ -35,4 +35,21 @@ if [[ -n "${AWS_ID_TOKEN:-}" ]]; then
 else
   echo "   no AWS_ID_TOKEN (id_tokens not supported/enabled on this instance)"
 fi
+echo "== 5. GITLAB_AGENT_TOKEN: who it is and its role on this project (token NOT printed)"
+if [[ -n "${GITLAB_AGENT_TOKEN:-}" ]]; then
+  me=$(curl -s --max-time 10 -H "PRIVATE-TOKEN: $GITLAB_AGENT_TOKEN" "$CI_API_V4_URL/user")
+  uid=$(python3 -c 'import sys,json; d=json.loads(sys.argv[1] or "{}"); print(d.get("id",""))' "$me" 2>/dev/null)
+  name=$(python3 -c 'import sys,json; d=json.loads(sys.argv[1] or "{}"); print(d.get("username", d.get("message","?")))' "$me" 2>/dev/null)
+  echo "   token user: ${name:-?}"
+  if [[ -n "$uid" ]]; then
+    lvl=$(curl -s --max-time 10 -H "PRIVATE-TOKEN: $GITLAB_AGENT_TOKEN" "$CI_API_V4_URL/projects/$CI_PROJECT_ID/members/all/$uid" \
+          | python3 -c 'import sys,json; print(json.load(sys.stdin).get("access_level",""))' 2>/dev/null)
+    case "$lvl" in
+      10) role="Guest";; 15) role="Planner";; 20) role="Reporter";; 30) role="Developer";; 40) role="Maintainer";; 50) role="Owner";; *) role="unknown ($lvl)";;
+    esac
+    echo "   role on this project: $role   (the board agent needs Developer or higher)"
+  fi
+else
+  echo "   GITLAB_AGENT_TOKEN not set"
+fi
 echo "SUCCESS: diagnostics complete -- paste this log back"

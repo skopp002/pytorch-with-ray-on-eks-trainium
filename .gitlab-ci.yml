@@ -1,6 +1,7 @@
 # GitLab CI for this repo. The GitHub equivalent is .github/workflows/ (same scripts).
 #
-#   board-agent        scheduled: issues in "In Progress" -> AgentCore coding agent (Ergo) -> MR
+#   board-agent        scheduled: issues in "In Progress" -> AgentCore coding agent (Ergo) -> MR, and
+#                      `/fix <what to change>` comments by the issue author on agent MRs -> new commit
 #   agent-unit-tests   offline tests of the bridge + agent code, on every push to usecase/ and agent/ branches
 #   connectivity-check / aws-credential-vendor-test   one-off diagnostics; run them from "Run pipeline"
 #                      with DIAGNOSE=1
@@ -13,6 +14,7 @@
 #   AGENT_RUNTIME_ARN, AGENT_JOBS_BUCKET   from agentcore/deploy.sh
 #   AGENT_BASE_BRANCH                      branch the agent starts from (default: the default branch)
 #   GITLAB_AGENT_TOKEN  (masked)           project access token: Developer, api + write_repository
+#   AGENT_FIX_USERS     (optional)         extra usernames, besides the issue author, allowed to /fix
 
 variables:
   AWS_CREDS_TARGET_ROLE: arn:aws:iam::146666888814:role/gitlab-ci-agent-bridge

@@ -2,7 +2,7 @@
 # Deploy the board agent's AWS side (idempotent; safe to re-run after a code change).
 #
 #   ./agentcore/deploy.sh --account 146666888814 [--region us-west-2] [--bridge-role gitlab-ci-agent-bridge]
-#                         [--github-repo owner/name] [--plan]
+#                         [--github-repo owner/name] [--plan] [--skip-build]
 #
 # Creates or updates, all named "$NAME" (board-agent):
 #   S3   $NAME-jobs-<account>-<region>   job hand-off (agent-jobs/*, expires after 14 days) + build/ source zip
@@ -15,10 +15,11 @@
 # GitHub OIDC role from --github-repo): InvokeAgentRuntime on that one runtime + the agent-jobs/ prefix.
 #
 # Needs: aws CLI v2, python3, zip, and credentials for --account (e.g. `aws sso login`).
-# --plan prints what it would do and changes nothing.
+# --plan prints what it would do and changes nothing. --skip-build reuses the image already in ECR
+# (e.g. to finish a run whose build succeeded but whose shell lost its connection).
 set -euo pipefail
 
-ACCOUNT="" REGION="us-west-2" BRIDGE_ROLE="gitlab-ci-agent-bridge" GITHUB_REPO="" PLAN=0
+ACCOUNT="" REGION="us-west-2" BRIDGE_ROLE="gitlab-ci-agent-bridge" GITHUB_REPO="" PLAN=0 SKIP_BUILD=0
 NAME="board-agent" RUNTIME_NAME="board_agent"
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -27,6 +28,7 @@ while [[ $# -gt 0 ]]; do
     --bridge-role) BRIDGE_ROLE="$2"; shift 2;;
     --github-repo) GITHUB_REPO="$2"; shift 2;;
     --plan) PLAN=1; shift;;
+    --skip-build) SKIP_BUILD=1; shift;;
     *) echo "unknown argument $1" >&2; exit 2;;
   esac
 done
@@ -67,6 +69,8 @@ do_ aws s3api put-bucket-lifecycle-configuration --bucket "$BUCKET" --lifecycle-
 echo "== 2. ECR repository $ECR_REPO"
 aws ecr describe-repositories --repository-names "$ECR_REPO" >/dev/null 2>&1 && echo "   exists" || \
   do_ aws ecr create-repository --repository-name "$ECR_REPO" --image-scanning-configuration scanOnPush=true >/dev/null
+do_ aws ecr put-lifecycle-policy --repository-name "$ECR_REPO" --lifecycle-policy-text \
+  '{"rules":[{"rulePriority":1,"description":"drop untagged images after a day","selection":{"tagStatus":"untagged","countType":"sinceImagePushed","countUnit":"days","countNumber":1},"action":{"type":"expire"}}]}' >/dev/null
 
 ensure_role() {  # ensure_role <name> <trust-template> <policy-name> <policy-template>
   render "$HERE/iam/$2" > "$TMP/trust.json"; render "$HERE/iam/$4" > "$TMP/policy.json"
@@ -98,14 +102,22 @@ else
 fi
 
 echo "== 5. Build the image from this working tree (agentcore/ + usecases/*/requirements.txt)"
-( cd "$ROOT" && zip -qr "$TMP/source.zip" agentcore -x '*/__pycache__/*' '*/.pytest_cache/*' \
+[[ $SKIP_BUILD == 1 ]] || ( cd "$ROOT" && zip -qr "$TMP/source.zip" agentcore -x '*/__pycache__/*' '*/.pytest_cache/*' \
     && find usecases -maxdepth 2 -name requirements.txt -print | zip -q "$TMP/source.zip" -@ )
-do_ aws s3 cp --quiet "$TMP/source.zip" "s3://$BUCKET/build/source.zip"
-if [[ $PLAN == 1 ]]; then echo "   [plan] aws codebuild start-build --project-name $NAME-image"; IMAGE="<digest after build>"; else
+[[ $SKIP_BUILD == 1 ]] || do_ aws s3 cp --quiet "$TMP/source.zip" "s3://$BUCKET/build/source.zip"
+if [[ $SKIP_BUILD == 1 ]]; then
+  DIGEST=$(aws ecr describe-images --repository-name "$ECR_REPO" --image-ids imageTag=latest \
+           --query 'imageDetails[0].imageDigest' --output text)
+  IMAGE="$ACCOUNT.dkr.ecr.$REGION.amazonaws.com/$ECR_REPO@$DIGEST"; echo "   --skip-build: reusing $IMAGE"
+elif [[ $PLAN == 1 ]]; then echo "   [plan] aws codebuild start-build --project-name $NAME-image"; IMAGE="<digest after build>"; else
   BUILD=$(aws codebuild start-build --project-name "$NAME-image" --query build.id --output text)
   echo "   $BUILD (10-20 min: torch + ray for the use-case test env)"
-  while STATUS=$(aws codebuild batch-get-builds --ids "$BUILD" --query 'builds[0].buildStatus' --output text) \
-        && [[ "$STATUS" == IN_PROGRESS ]]; do sleep 20; done
+  STATUS=IN_PROGRESS
+  while [[ "$STATUS" == IN_PROGRESS ]]; do   # a failed poll (network blip, expired SSO) just retries
+    sleep 20
+    STATUS=$(aws codebuild batch-get-builds --ids "$BUILD" --query 'builds[0].buildStatus' --output text 2>/dev/null) \
+      || { echo "   (couldn't read build status; retrying. If your SSO login expired: aws sso login)"; STATUS=IN_PROGRESS; }
+  done
   [[ "$STATUS" == SUCCEEDED ]] || { echo "!! build $STATUS: $(aws codebuild batch-get-builds --ids "$BUILD" \
       --query 'builds[0].logs.deepLink' --output text)" >&2; exit 1; }
   DIGEST=$(aws ecr describe-images --repository-name "$ECR_REPO" --image-ids imageTag=latest \
@@ -113,6 +125,12 @@ if [[ $PLAN == 1 ]]; then echo "   [plan] aws codebuild start-build --project-na
   IMAGE="$ACCOUNT.dkr.ecr.$REGION.amazonaws.com/$ECR_REPO@$DIGEST"
 fi
 echo "   image $IMAGE"
+if [[ $PLAN == 0 ]]; then   # AgentCore Runtime caps images at 2048 MB (fixed quota): fail here, not at create
+  MB=$(aws ecr describe-images --repository-name "$ECR_REPO" --image-ids imageDigest="${IMAGE##*@}" \
+       --query 'imageDetails[0].imageSizeInBytes' --output text | awk '{printf "%d", $1/1048576}')
+  echo "   size ${MB} MB (AgentCore limit 2048 MB)"
+  (( MB <= 2048 )) || { echo "!! image too large for AgentCore Runtime; slim agentcore/agent/Dockerfile" >&2; exit 1; }
+fi
 
 echo "== 6. AgentCore runtime $RUNTIME_NAME"
 runtime_id() {  # the id of $RUNTIME_NAME, or empty. (--query --output text runs per page: don't.)

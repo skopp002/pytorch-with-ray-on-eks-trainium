@@ -78,3 +78,17 @@ def test_failure_still_writes_result(tmp_path, monkeypatch):
                      make_runner=ScriptedRunner)
     assert res["status"] == "error" and "use case" in res["error"]
     assert (store / "output" / "result.json").exists() and (store / "output" / "result.patch").exists()
+
+
+def test_fix_prompt_carries_request_and_thread(tmp_path, monkeypatch):
+    import usecase as uc_mod
+    root = tmp_path / "repo" / UC
+    root.mkdir(parents=True)
+    (root / "usecase.yaml").write_text(MANIFEST)
+    uc = uc_mod.resolve(str(tmp_path / "repo"), [], "panel: 07")
+    prompt = worker.build_prompt({"mode": "fix", "issue_iid": 7, "title": "t", "body": "panel: 07",
+                                  "fix_request": "use 4 workers", "fix_author": "alice",
+                                  "review_comments": [{"author": "bob", "body": "nit", "path": "x.py"}],
+                                  "change_description": "prev"}, uc)
+    assert "FOLLOW-UP" in prompt and ">>> use 4 workers" in prompt and "bob on x.py: nit" in prompt
+    assert "usecases/demo/panels/07_*" in prompt

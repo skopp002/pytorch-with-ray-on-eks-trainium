@@ -61,7 +61,14 @@ Done already: the role `gitlab-ci-agent-bridge` (trusted by the credential vendo
    line `panel: 07`, and drag it to **In Progress**. To run it now instead of waiting: Run pipeline with
    `ISSUE_NUMBER=<n>`.
 
-The labels `Agent Running`, `Agent Review` and `Agent Failed` are created on the first run. Add **Agent
+The labels `Agent Running`, `Agent Review` and `Agent Failed` are created on the first run.
+
+**Follow-ups with `/fix`.** On the agent's MR, the **issue's author** comments `/fix <what to change>` (also
+`/agent fix ...`, in a normal or a diff comment). The next poll runs the agent on the MR's branch with the
+request, the other review comments and the previous report. It pushes **one new commit to the same MR**
+(no force-push) and replies with the summary and verify table. The agent acknowledges each `/fix` once and
+never repeats it. A `/fix` from anyone else gets a reply and is ignored. `AGENT_FIX_USERS` (comma-separated)
+allows more people. On GitHub, a `/fix` comment starts the workflow at once; on GitLab, the next scheduled run picks it up. Add **Agent
 Review** as a board list if you want to see it there. To retry a failed issue, move it back to **In Progress**.
 
 ## Set up on GitHub (when you copy the repo)
@@ -92,13 +99,12 @@ Review** as a board list if you want to see it there. To retry a failed issue, m
 ## What has been tested
 | | Status |
 |---|---|
-| Offline unit tests (`python -m pytest agentcore/agent/tests ci/tests`): scope against the real use case, guard, Ergo-only env + IAM, worker end to end with a scripted model (out-of-scope edits reverted), runtime payload validation, bridge end to end against a real temp git remote (push, MR, labels, draft on failing verify) | ✅ 37 passed |
-| `deploy.sh --plan` against account 146666888814 | ✅ read-only, prints the expected create steps |
+| Offline unit tests (`python -m pytest agentcore/agent/tests ci/tests`): scope against the real use case, guard, Ergo-only env + IAM, worker end to end with a scripted model (out-of-scope edits reverted), runtime payload validation, bridge end to end against a real temp git remote (push, MR, labels, draft on failing verify), `/fix` parsing, authorization (issue author only), handled-once, and a fast-forward commit on the same branch | ✅ 48 passed |
+| `deploy.sh` to account 146666888814 (us-west-2) | ✅ image 934 MB (AgentCore caps images at 2048 MB), runtime READY, test invoke answered, Ergo proxy up (`global.amazon.ergo-1.0`) |
 | GitLab runner → AWS (STS, S3, AgentCore endpoints), credential vendor → `gitlab-ci-agent-bridge` | ✅ CI jobs on gitlab.aws.dev |
-| **Not run yet** | `deploy.sh` for real (image build, runtime creation), a Claude Code session through the Ergo proxy inside AgentCore, a full issue → MR run, the GitHub workflow |
+| **Not run yet** | a Claude Code session through Ergo inside AgentCore, a full issue → MR run, a `/fix` round trip, the GitHub workflow |
 
 ## Known limits (v1)
 - **One session per issue.** The reference repo's plan → sub-task → acceptance orchestrator isn't ported yet. Here the guard and scope keep one session on track. Porting it is the next step if issues get bigger.
 - **Ergo through LiteLLM** is a translated path (Anthropic Messages → Responses API). Tool use is what the Ergo sample supports. The first real run will show how well it holds up over long sessions.
 - **Budget** is capped by `max_turns` (`usecase.yaml: max_turns`, default 60) and the runtime's 8-hour lifetime. The Agent SDK can't price Ergo, so there's no dollar cap yet.
-- **MR feedback** (`/agent fix` comments) is not wired yet.
