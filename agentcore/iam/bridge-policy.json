@@ -2,4 +2,6 @@
   {"Sid": "InvokeTheBoardAgents", "Effect": "Allow", "Action": "bedrock-agentcore:InvokeAgentRuntime",
    "Resource": ["{{RUNTIME_ARN}}", "{{RUNTIME_ARN}}/*", "{{REVIEWER_ARN}}", "{{REVIEWER_ARN}}/*"]},
   {"Sid": "JobFiles", "Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject"],
-   "Resource": "arn:aws:s3:::{{BUCKET}}/agent-jobs/*"}]}
+   "Resource": "arn:aws:s3:::{{BUCKET}}/agent-jobs/*"},
+  {"Sid": "SeeMissingResultsAsNotFound", "Effect": "Allow", "Action": "s3:ListBucket",
+   "Resource": "arn:aws:s3:::{{BUCKET}}", "Condition": {"StringLike": {"s3:prefix": ["agent-jobs/*"]}}}]}
