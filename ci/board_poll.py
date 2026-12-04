@@ -1013,12 +1013,18 @@ class Aws:
             return {"status": "unparsed", "raw": body[:300].decode(errors="replace")}
 
     def wait_result(self, key: str, minutes: int) -> Dict:
+        from botocore.exceptions import ClientError
         deadline = time.time() + minutes * 60
         while time.time() < deadline:
             try:
                 obj = self.s3.get_object(Bucket=self.bucket, Key=key)
                 return json.loads(obj["Body"].read())
             except self.s3.exceptions.NoSuchKey:
+                time.sleep(20)
+            except ClientError as exc:
+                # Without s3:ListBucket, S3 answers "not written yet" with AccessDenied, not NoSuchKey.
+                if exc.response.get("Error", {}).get("Code") not in ("AccessDenied", "403"):
+                    raise
                 time.sleep(20)
         raise RuntimeError(f"no result after {minutes} min (s3://{self.bucket}/{key}); "
                            "check the runtime's CloudWatch logs")
