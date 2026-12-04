@@ -5,8 +5,10 @@ FROM --platform=linux/arm64 public.ecr.aws/docker/library/python:3.12-slim-bookw
 
 # git for the snapshot repo + diff; ripgrep backs Claude Code's Grep; curl/unzip for the AWS CLI
 # (some use-case tests shell out to `aws` against their local emulator, never to real AWS).
+# bubblewrap: Claude Code's sandbox for CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 (the agent's Bash/pytest run
+# without the runtime's credentials). Without it the CLI refuses to start.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends git ca-certificates ripgrep curl unzip procps \
+ && apt-get install -y --no-install-recommends git ca-certificates ripgrep curl unzip procps bubblewrap \
  && curl -sSfL https://awscli.amazonaws.com/awscli-exe-linux-aarch64.zip -o /tmp/awscli.zip \
  && unzip -q /tmp/awscli.zip -d /tmp && /tmp/aws/install && rm -rf /tmp/aws /tmp/awscli.zip \
  && rm -rf /var/lib/apt/lists/*

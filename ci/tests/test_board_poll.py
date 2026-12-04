@@ -67,6 +67,9 @@ class FakeScm:
         return [c for c in (board_poll._change(m["number"], head, m["base"], f"https://example/mr/{m['number']}",
                                                m["title"], m["description"]) for head, m in self.mrs.items()) if c]
 
+    def change_state(self, number):
+        return getattr(self, "states", {}).get(number, "opened")
+
     def find_change(self, head):
         return next((c for c in self.agent_changes() if c["head"] == head), None)
 
@@ -449,3 +452,67 @@ def test_resolved_conflict_clears_the_label(repo):
     board_poll.review_loop(scm, FakeAws(), {**ISSUE, "labels": ISSUE["labels"] + ["Merge Conflict"]},
                            "agent/3-demo-app", "main", {"status": "changes"})
     assert (3, (), ("Merge Conflict",)) in scm.labels
+
+
+SCORED = {**APPROVE, "score": 84, "scores": {"correctness": 5, "tests": 4, "scope_safety": 5, "code_quality": 4,
+                                             "docs": 3}}
+
+
+def scoreboard_file(origin, path):
+    return subprocess.run(["git", "--git-dir", str(origin), "show", f"scoreboard:{path}"],
+                          capture_output=True, text=True).stdout
+
+
+def test_run_is_recorded_on_the_scoreboard_branch_with_the_opus_score(repo, monkeypatch):
+    origin, _ = repo
+    monkeypatch.setenv("REVIEWER_RUNTIME_ARN", "arn:reviewer")
+    scm = FakeScm(origin)
+    board_poll.run_issue(scm, ISSUE, FakeAws(patch("a.txt", "one", "two"), reviews=[SCORED]))
+    rec = json.loads(scoreboard_file(origin, "runs/3.json"))
+    assert rec["outcome"] == "merged" and rec["branch"] == "agent/3-demo-app" and rec["mr"]["number"] == 10
+    assert rec["attempts"][0]["reviews"][0]["score"] == 84
+    page = scoreboard_file(origin, "SCOREBOARD.md")
+    assert "#3" in page and "✅ merged" in page and "| 84 |" in page
+    assert "84" in scoreboard_file(origin, "scoreboard.csv")
+    assert "Quality score: 84/100" in "".join(scm.notes)         # also on the MR
+    assert origin_git(origin, "rev-parse", "main").strip() == origin_git(origin, "rev-parse", "main~0").strip()
+    assert "SCOREBOARD.md" not in origin_git(origin, "ls-tree", "--name-only", "main")   # never on main
+
+
+def test_refresh_marks_mrs_merged_by_people(repo, monkeypatch):
+    origin, _ = repo
+    monkeypatch.setenv("AUTO_MERGE", "0")
+    monkeypatch.setenv("REVIEWER_RUNTIME_ARN", "arn:reviewer")
+    scm = FakeScm(origin)
+    board_poll.run_issue(scm, ISSUE, FakeAws(patch("a.txt", "one", "two"), reviews=[SCORED]))
+    assert json.loads(scoreboard_file(origin, "runs/3.json"))["outcome"] == "approved"
+    scm.states = {10: "merged"}
+    board_poll.refresh_scoreboard(scm)
+    rec = json.loads(scoreboard_file(origin, "runs/3.json"))
+    assert rec["outcome"] == "merged" and rec["merged_by"] == "human"
+
+
+def test_scoreboard_never_breaks_the_issue_run(repo, monkeypatch):
+    origin, _ = repo
+    scm = FakeScm(origin)
+    monkeypatch.setattr(board_poll, "publish_scoreboard", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("x")))
+    board_poll.run_issue(scm, ISSUE, FakeAws(patch("a.txt", "one", "two")))
+    assert "agent/3-demo-app" in scm.mrs
+
+
+def test_scoreboard_render_first_try_and_score_columns():
+    import scoreboard
+    rec = {"issue": 5, "title": "Add | pipe", "usecase": "demo", "outcome": "merged",
+           "attempts": [{"kind": "issue", "started": "2026-12-04T10:00:00Z", "finished": "2026-12-04T10:30:00Z",
+                         "coder": {"tests_passed": True, "commits": 2, "turns": 30, "subtasks_done": 2,
+                                   "subtasks_planned": 2, "model": "global.amazon.ergo-1.0"},
+                         "reviews": [{"round": 1, "decision": "request_changes", "score": 60,
+                                      "findings": {"major": 1}},
+                                     {"round": 2, "decision": "approve", "score": 88, "findings": {}}]}]}
+    s = scoreboard.stats(rec)
+    assert (s["first_tests"], s["first_review"], s["rounds_to_approval"]) == (True, "request_changes", 2)
+    assert (s["first_score"], s["final_score"], s["minutes"]) == (60, 88, 30.0)
+    page = scoreboard.render([rec])
+    assert "60 → 88" in page and "Add \\| pipe" in page and "100% (1/1)" in page
+    assert scoreboard.to_csv([rec]).splitlines()[1].startswith("5,")
+    assert "no agent runs yet" in scoreboard.render([])

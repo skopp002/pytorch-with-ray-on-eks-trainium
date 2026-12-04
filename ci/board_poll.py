@@ -84,6 +84,9 @@ def http(method: str, url: str, headers: Dict[str, str], body: Any = None) -> An
     return json.loads(raw) if raw else None
 
 
+IDENT = ["-c", "user.name=Board Agent (Ergo)", "-c", "user.email=board-agent@noreply.invalid"]
+
+
 def git(*args: str, check: bool = True, secret: str = "") -> str:
     proc = subprocess.run(["git", *args], capture_output=True, text=True)
     if check and proc.returncode:
@@ -161,6 +164,10 @@ class GitLab:
 
     def find_change(self, head: str) -> Optional[Dict]:
         return next((c for c in self.agent_changes() if c["head"] == head), None)
+
+    def change_state(self, number: int) -> str:
+        """"opened" | "merged" | "closed" (scoreboard refresh)."""
+        return http("GET", self._u(f"/merge_requests/{number}"), self.h).get("state", "opened")
 
     def mark_ready(self, number: int) -> None:
         mr = http("GET", self._u(f"/merge_requests/{number}"), self.h)
@@ -300,6 +307,11 @@ class GitHub:
 
     def find_change(self, head: str) -> Optional[Dict]:
         return next((c for c in self.agent_changes() if c["head"] == head), None)
+
+    def change_state(self, number: int) -> str:
+        """"opened" | "merged" | "closed" (scoreboard refresh)."""
+        pr = http("GET", self._u(f"/pulls/{number}"), self.h)
+        return "merged" if pr.get("merged_at") else ("closed" if pr.get("state") == "closed" else "opened")
 
     def mark_ready(self, number: int) -> None:
         pr = http("GET", self._u(f"/pulls/{number}"), self.h)
@@ -500,7 +512,7 @@ def apply_result(aws, job_id: str, start_ref: str, branch: str, message: str, sc
     New runtimes return the whole commit series (one commit per sub-task, ``result.mbox``), applied with
     ``git am`` so each sub-task stays its own commit. Older ones return one patch, committed as one commit.
     """
-    ident = ["-c", "user.name=Board Agent (Ergo)", "-c", "user.email=board-agent@noreply.invalid"]
+    ident = IDENT
     with tempfile.TemporaryDirectory() as tmp:
         mbox, patch = os.path.join(tmp, "result.mbox"), os.path.join(tmp, "result.patch")
         git("checkout", "-q", "-B", branch, start_ref)
@@ -551,6 +563,8 @@ def run_issue(scm, issue: Dict, aws) -> str:
         return defer(scm, issue, uc, other)
     job_id = new_job_id(n)
     labels = issue["labels"]
+    attempt = new_attempt("issue", job_id)
+    head = None
     scm.relabel(n, [RUNNING], [FAILED, WAITING])
     scm.comment(n, f"🤖 Picked up by the board agent (job `{job_id}`, base `{base}`). Run: {scm.run_url()}")
     try:
@@ -572,6 +586,7 @@ def run_issue(scm, issue: Dict, aws) -> str:
         job = {"mode": "issue", "issue_iid": n, "title": issue["title"], "body": issue["body"],
                "labels": labels, "web_url": issue["url"], "base_branch": base, "platform": scm.platform}
         result = dispatch(aws, job_id, f"origin/{base}", job)
+        attempt["coder"] = coder_stats(result)
         status = result.get("status")
         if status not in ("changes", "changes_unverified"):
             raise RuntimeError(no_change_reason(result))
@@ -587,8 +602,10 @@ def run_issue(scm, issue: Dict, aws) -> str:
         scm.comment(n, f"🤖 The board agent stopped on job `{job_id}`:\n\n```\n{str(exc)[:3000]}\n```\n"
                        f"Move the issue back to **{TRIGGER}** to retry. Run: {scm.run_url()}")
         scm.relabel(n, [FAILED], [RUNNING, TRIGGER])
+        record(scm, issue, attempt, "failed", usecase=uc, head=head, error=str(exc)[:500])
         raise
-    review_loop(scm, aws, {**issue, "labels": labels}, head, base, result)
+    loop = review_loop(scm, aws, {**issue, "labels": labels}, head, base, result, card=attempt)
+    record(scm, issue, attempt, outcome_of(loop, status), usecase=uc, head=head)
     return link
 
 
@@ -670,13 +687,17 @@ def run_fix(scm, fix: Dict, aws) -> str:
     n, number, c = fix["issue"], fix["number"], fix["comment"]
     scm.comment_change(number, f"🤖 Working on this `/fix`. Run: {scm.run_url()} <!-- {FIX_MARK}{c['id']} -->")
     issue = scm.get(n)
+    attempt = new_attempt("fix", "", ask=fix["ask"][:300], requested_by=c["author"])
     try:
         result = fix_once(scm, aws, issue, fix, fix["ask"], c["author"], skip_id=c["id"])
+        attempt["coder"] = coder_stats(result)
     except Exception as exc:
         scm.comment_change(number, f"🤖 The board agent stopped on this `/fix`:\n\n```\n{str(exc)[:3000]}\n```\n"
                                    f"Comment `/fix ...` again to retry. Run: {scm.run_url()}")
+        record(scm, issue, attempt, "failed", usecase=fix.get("usecase"), head=fix["head"], error=str(exc)[:500])
         raise
-    review_loop(scm, aws, issue, fix["head"], fix["base"], result)
+    loop = review_loop(scm, aws, issue, fix["head"], fix["base"], result, card=attempt)
+    record(scm, issue, attempt, outcome_of(loop, result.get("status")), usecase=fix.get("usecase"), head=fix["head"])
     return fix["url"]
 
 
@@ -695,11 +716,16 @@ def review_comment(verdict: Dict, round_no: int, sha: str) -> str:
     rows = "\n".join(f"| {f['severity']} | `{f.get('file') or ''}{':' + str(f['line']) if f.get('line') else ''}` | "
                      f"{f.get('issue', '')} | {f.get('fix', '')} |" for f in verdict.get("findings") or [])
     verify = ", ".join(f"{'✅' if v['rc'] == 0 else '❌'} `{v['cmd']}`" for v in verdict.get("verify") or [])
+    scores = verdict.get("scores") or {}
+    score = (f"**Quality score: {verdict['score']}/100**"
+             + (" (" + ", ".join(f"{k.replace('_', ' ')} {v}/5" for k, v in scores.items()) + ")" if scores else "")
+             + "\n\n") if verdict.get("score") is not None else ""
     return (f"### 🧐 Review by Claude Opus 5.5: {icon} (round {round_no}, `{sha[:10]}`)\n\n"
-            f"{verdict.get('summary') or ''}\n\n"
+            f"{score}{verdict.get('summary') or ''}\n\n"
             + (f"| severity | where | issue | fix |\n|---|---|---|---|\n{rows}\n\n" if rows else "")
             + (f"Reviewer's own test run: {verify}\n\n" if verify else "")
-            + f"_Code by Amazon Ergo 1.0; review by `{verdict.get('model', 'claude-opus-5-5')}` (read-only)._ "
+            + f"_Code by Amazon Ergo 1.0; review and score by `{verdict.get('model', 'claude-opus-5-5')}` "
+              f"(read-only: it never changes the code)._ "
             f"<!-- {REVIEW_MARK}{round_no}:{sha} -->")
 
 
@@ -756,7 +782,8 @@ def hand_conflict_to_human(scm, issue: Dict, change: Dict, files: List[str]) -> 
     return "merge_conflict"
 
 
-def review_loop(scm, aws, issue: Dict, head: str, base: str, coder_result: Dict) -> str:
+def review_loop(scm, aws, issue: Dict, head: str, base: str, coder_result: Dict,
+                card: Optional[Dict] = None) -> str:
     """Opus reviews; on "request_changes" the Ergo coder fixes (up to REVIEW_ROUNDS); on approve, merge.
 
     Auto-merge needs ALL of: AUTO_MERGE=1, Opus approved this exact head commit, the coder's and the
@@ -782,6 +809,8 @@ def review_loop(scm, aws, issue: Dict, head: str, base: str, coder_result: Dict)
         except Exception as exc:  # noqa: BLE001 - leave it to a human
             scm.comment_change(change["number"], f"🤖 Review failed: `{str(exc)[:500]}`. A human needs to review.")
             return "review_error"
+        if card is not None:
+            card["reviews"].append(review_stats(verdict, round_no))
         decision = verdict.get("decision")
         if decision == "approve":
             verified = coder_result.get("status") == "changes" and all(v["rc"] == 0 for v in verdict.get("verify") or [])
@@ -808,6 +837,8 @@ def review_loop(scm, aws, issue: Dict, head: str, base: str, coder_result: Dict)
         ask = _findings_as_request(verdict)
         try:
             coder_result = fix_once(scm, aws, issue, change, ask, author="reviewer (Claude Opus 5.5)")
+            if card is not None:
+                card["fixes"].append(coder_stats(coder_result))
         except Exception as exc:  # noqa: BLE001
             scm.comment_change(change["number"], f"🤖 The coder couldn't address the review: `{str(exc)[:500]}`")
             return "fix_failed"
@@ -821,6 +852,136 @@ def _findings_as_request(verdict: Dict) -> str:
             where = f"{f.get('file') or ''}{':' + str(f['line']) if f.get('line') else ''}"
             lines.append(f"- [{f['severity']}] {where} {f.get('issue', '')} Fix: {f.get('fix', '')}".strip())
     return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------- scoreboard (how Ergo did, per issue)
+
+SCOREBOARD_BRANCH = env("SCOREBOARD_BRANCH", "scoreboard")
+OUTCOMES = {"merged": "merged", "approved": "approved", "approved_not_merged": "approved",
+            "needs_human": "needs human", "review_error": "needs human", "fix_failed": "needs human",
+            "merge_conflict": "merge conflict", "no_reviewer": "awaiting review", "no_change_request": "closed"}
+
+
+def now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def new_attempt(kind: str, job_id: str, **extra: Any) -> Dict:
+    return {"kind": kind, "job_id": job_id, "started": now(), "coder": None, "reviews": [], "fixes": [], **extra}
+
+
+def coder_stats(result: Dict) -> Dict:
+    """What the HARNESS measured for one Ergo run (never the model's own claims)."""
+    verify = result.get("verify") or []
+    subtasks = result.get("subtasks") or []
+    return {"status": result.get("status"), "tests_passed": bool(verify) and all(v["rc"] == 0 for v in verify),
+            "verify": [{"cmd": v.get("cmd"), "rc": v.get("rc")} for v in verify],
+            "turns": int(result.get("turns") or 0), "subtasks_planned": len(subtasks),
+            "subtasks_done": sum(1 for t in subtasks if t.get("status") == "done"),
+            "commits": len(result.get("commits") or []), "files": len(result.get("files") or []),
+            "denied": len(result.get("denied") or []), "reverted": len(result.get("reverted") or []),
+            "new_usecase": bool(result.get("new_usecase")), "model": result.get("model", ""),
+            "error": (result.get("error") or "")[:300]}
+
+
+def review_stats(verdict: Dict, round_no: int) -> Dict:
+    sev: Dict[str, int] = {}
+    for f in verdict.get("findings") or []:
+        sev[f.get("severity", "major")] = sev.get(f.get("severity", "major"), 0) + 1
+    verify = verdict.get("verify") or []
+    return {"round": round_no, "decision": verdict.get("decision"), "findings": sev,
+            "score": verdict.get("score"), "scores": verdict.get("scores") or {},
+            "tests_passed": bool(verify) and all(v["rc"] == 0 for v in verify),
+            "sha": (verdict.get("sha") or "")[:12], "model": verdict.get("model", "")}
+
+
+def outcome_of(loop_result: str, coder_status: Optional[str]) -> str:
+    outcome = OUTCOMES.get(loop_result, loop_result)
+    if coder_status != "changes" and outcome in ("approved", "awaiting review"):
+        return "draft"           # its tests failed: never merged automatically
+    return outcome
+
+
+def publish_scoreboard(scm, update, message: str) -> None:
+    """Apply ``update(runs_dir)`` on the scoreboard branch, re-render the page and push (retries on races).
+
+    The branch holds only data (runs/*.json) and the rendered page: the bot never pushes to the default branch.
+    """
+    import scoreboard   # ci/scoreboard.py, next to this file
+
+    url = scm.push_url()
+    for attempt in range(4):
+        with tempfile.TemporaryDirectory() as tmp:
+            git("init", "-q", tmp)
+            if git("ls-remote", "--heads", url, f"refs/heads/{SCOREBOARD_BRANCH}", secret=scm.token).strip():
+                git("-C", tmp, "fetch", "-q", url, f"refs/heads/{SCOREBOARD_BRANCH}", secret=scm.token)
+                git("-C", tmp, "checkout", "-q", "-B", SCOREBOARD_BRANCH, "FETCH_HEAD")
+            else:
+                git("-C", tmp, "checkout", "-q", "--orphan", SCOREBOARD_BRANCH)
+            os.makedirs(os.path.join(tmp, "runs"), exist_ok=True)
+            update(os.path.join(tmp, "runs"))
+            scoreboard.write(tmp)
+            git("-C", tmp, "add", "-A")
+            if not git("-C", tmp, "status", "--porcelain").strip():
+                return
+            git("-C", tmp, *IDENT, "commit", "-q", "-m", message)
+            push = subprocess.run(["git", "-C", tmp, "push", "-q", url, f"HEAD:refs/heads/{SCOREBOARD_BRANCH}"],
+                                  capture_output=True, text=True)
+            if push.returncode == 0:
+                return
+            log(f"scoreboard push was rejected (try {attempt + 1}); fetching again")
+    raise RuntimeError(f"could not update the {SCOREBOARD_BRANCH} branch")
+
+
+def record(scm, issue: Dict, attempt: Dict, outcome: str, *, usecase: Optional[str] = None,
+           head: Optional[str] = None, error: str = "") -> None:
+    """Add this attempt to runs/<issue>.json and refresh the page. Never fails the issue run itself."""
+    attempt.update(finished=now(), outcome=outcome, **({"error": error} if error else {}))
+    change = scm.find_change(head) if head else None
+    n = issue["number"]
+
+    def update(runs: str) -> None:
+        path = os.path.join(runs, f"{n}.json")
+        rec = json.load(open(path)) if os.path.isfile(path) else {"issue": n, "attempts": []}
+        rec.update(title=issue.get("title", ""), url=issue.get("url", ""), outcome=outcome, updated=now())
+        if usecase:
+            rec["usecase"] = usecase
+        if head:
+            rec["branch"] = head
+        if change:
+            rec["mr"] = {"number": change["number"], "url": change["url"]}
+        rec["attempts"].append(attempt)
+        with open(path, "w") as fh:
+            json.dump(rec, fh, indent=1, sort_keys=True)
+
+    try:
+        publish_scoreboard(scm, update, f"Scoreboard: #{n} {attempt['kind']} -> {outcome}")
+    except Exception as exc:  # noqa: BLE001 - the scoreboard must never break the agent
+        log(f"scoreboard not updated for #{n}: {str(exc)[:300]}")
+
+
+def refresh_scoreboard(scm) -> None:
+    """On every push to the default branch: mark MRs that people merged or closed, then re-render the page."""
+    def update(runs: str) -> None:
+        for path in sorted(os.listdir(runs)):
+            if not path.endswith(".json"):
+                continue
+            full = os.path.join(runs, path)
+            rec = json.load(open(full))
+            number = (rec.get("mr") or {}).get("number")
+            if not number or rec.get("outcome") in ("merged", "closed"):
+                continue
+            try:
+                state = scm.change_state(number)
+            except Exception as exc:  # noqa: BLE001
+                log(f"scoreboard: can't read {scm.change_word} {number}: {exc}")
+                continue
+            if state in ("merged", "closed"):
+                rec.update(outcome=state, updated=now(), **({"merged_by": "human"} if state == "merged" else {}))
+                with open(full, "w") as fh:
+                    json.dump(rec, fh, indent=1, sort_keys=True)
+
+    publish_scoreboard(scm, update, "Scoreboard: refresh after a merge")
 
 
 class Aws:
@@ -864,6 +1025,9 @@ class Aws:
 
 
 def main() -> int:
+    if "--refresh-scoreboard" in sys.argv:      # the `scoreboard` CI job, on every push to the default branch
+        refresh_scoreboard(provider())
+        return 0
     scm = provider()
     scm.ensure_labels()
     limit = int(env("AGENT_MAX_JOBS", "1"))

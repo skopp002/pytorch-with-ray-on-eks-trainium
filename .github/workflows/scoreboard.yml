@@ -1,0 +1,28 @@
+# Refresh the Amazon Ergo scoreboard (SCOREBOARD.md on the `scoreboard` branch) on every push to the default
+# branch, i.e. every merged PR, whether the board agent or a person merged it. GitHub twin of the `scoreboard`
+# job in .gitlab-ci.yml. The board-agent workflow also updates the page whenever an agent run ends.
+name: Ergo scoreboard
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write          # push the scoreboard branch (never the default branch)
+  pull-requests: read      # read whether agent PRs were merged or closed
+
+concurrency:
+  group: board-agent       # same group as the board agent: both push the scoreboard branch
+  cancel-in-progress: false
+
+jobs:
+  scoreboard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Refresh the scoreboard
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 ci/board_poll.py --refresh-scoreboard

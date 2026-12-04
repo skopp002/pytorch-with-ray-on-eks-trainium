@@ -10,7 +10,8 @@ def test_all_model_slots_are_ergo_via_local_proxy():
     assert ergo_proxy.MODEL.endswith("amazon.ergo-1.0")
     assert env["CLAUDE_CODE_USE_BEDROCK"] == "0"
     assert not set(ergo_proxy.BYPASS_VARS) - {"CLAUDE_CODE_USE_BEDROCK"} & set(env)
-    assert ergo_proxy.claude_settings()["fallbackModel"] == []
+    settings = ergo_proxy.claude_settings()
+    assert settings == {"model": ergo_proxy.MODEL, "availableModels": [ergo_proxy.MODEL]}   # no other model
 
 
 def test_litellm_config_targets_bedrock_responses_api():
