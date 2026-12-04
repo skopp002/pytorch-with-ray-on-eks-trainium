@@ -2,7 +2,9 @@
 # GitHub twin of the `board-agent` job in .gitlab-ci.yml: same script (ci/board_poll.py), same runtime.
 #
 # Trigger: an issue labelled "In Progress", or (with GH_PROJECT_TOKEN + PROJECT_NUMBER) an issue whose
-# Projects v2 "Status" is "In Progress". Results: a PR from agent/issue-<n>, labels "Agent Review"/"Agent Failed".
+# Projects v2 "Status" is "In Progress". Results: one PR per issue from agent/<issue>-<short use case> (e.g. agent/42-cloudfront) (all the
+# run's sub-task agents, /fix requests and review fixes commit there), labels "Agent Review"/"Agent Failed"/
+# "Agent Waiting"/"Merge Conflict" (a human resolves conflicts; the agent never does), and `usecase:<name>`.
 # Follow-ups: the issue's author comments `/fix <what to change>` on that PR (conversation or review comment);
 # the agent pushes a new commit to the same PR. Others' /fix comments are answered and ignored
 # (AGENT_FIX_USERS adds more allowed logins).
@@ -10,6 +12,8 @@
 # Setup (once):
 #   ./agentcore/deploy.sh --account <id> --github-repo <owner>/<repo>   -> creates the OIDC role board-agent-github
 #   Repo variables: AWS_ROLE_ARN, AWS_REGION (us-west-2), AGENT_RUNTIME_ARN, AGENT_JOBS_BUCKET, AGENT_BASE_BRANCH
+#   Review + merge: REVIEWER_RUNTIME_ARN (Opus 5.5 reviewer), AUTO_MERGE ("1" on / "0" off, default on),
+#   REVIEW_ROUNDS (default 2). A manual run's `auto_merge` input overrides AUTO_MERGE for that run.
 #   Optional Projects v2: secret GH_PROJECT_TOKEN (Projects: read), variables PROJECT_OWNER, PROJECT_NUMBER,
 #   PROJECT_OWNER_TYPE (user|organization)
 #   Settings > Actions > General > Workflow permissions: allow GitHub Actions to create pull requests.
@@ -30,6 +34,11 @@ on:
       issue_number:
         description: "Run this issue now (optional)"
         required: false
+      auto_merge:
+        description: "Auto-merge what Opus approves (this run only)"
+        type: choice
+        options: ["default", "1", "0"]
+        default: "default"
 
 permissions:
   contents: write
@@ -70,6 +79,9 @@ jobs:
           AGENT_BASE_BRANCH: ${{ vars.AGENT_BASE_BRANCH }}
           AWS_REGION: ${{ vars.AWS_REGION || 'us-west-2' }}
           AGENT_FIX_USERS: ${{ vars.AGENT_FIX_USERS }}
+          REVIEWER_RUNTIME_ARN: ${{ vars.REVIEWER_RUNTIME_ARN }}
+          REVIEW_ROUNDS: ${{ vars.REVIEW_ROUNDS || '2' }}
+          AUTO_MERGE: ${{ github.event.inputs.auto_merge != '' && github.event.inputs.auto_merge != 'default' && github.event.inputs.auto_merge || vars.AUTO_MERGE || '1' }}
           # Only for "issues" events: on a PR comment, github.event.issue.number is the PR's number.
           ISSUE_NUMBER: ${{ github.event.inputs.issue_number || (github.event_name == 'issues' && github.event.issue.number) || '' }}
         run: python3 ci/board_poll.py

@@ -18,7 +18,9 @@ WORKDIR /app
 COPY agentcore/agent/requirements.txt ./requirements.txt
 RUN pip install -r requirements.txt
 
-# One venv per use case: usecases/<name>/requirements.txt -> /opt/testenv/<name>
+# One venv per use case: usecases/<name>/requirements.txt -> /opt/testenv/<name>, stamped with the sha256
+# of its requirements. A use case that is new, or whose branch changed requirements.txt, gets a venv
+# built at job time instead (worker.ensure_venv, under /tmp/testenv).
 # AgentCore caps images at 2048 MB (fixed quota). PyPI's linux/arm64 torch wheels pull several GB of
 # CUDA libraries (nvidia-*) the CPU-only microVM can't use, so torch comes from PyTorch's CPU index
 # first: `torch==X` in requirements.txt is then already satisfied by `X+cpu`.
@@ -32,6 +34,7 @@ RUN set -e; for req in /tmp/usecases/*/requirements.txt; do \
       "$pip" install -q pip -r "$req"; \
       if "$pip" list 2>/dev/null | grep -qi '^nvidia-'; then echo "CUDA wheels slipped in for $name" >&2; exit 1; fi; \
       find "/opt/testenv/$name" -name '__pycache__' -prune -exec rm -rf {} +; \
+      sha256sum "$req" | cut -d' ' -f1 > "/opt/testenv/$name/.requirements.sha256"; \
     done; rm -rf /tmp/usecases /root/.cache
 
 # No `chown -R` over /app or /opt/testenv: that would copy every file into a new layer (it doubled the

@@ -29,14 +29,32 @@ class RunResult:
     errors: List[str] = field(default_factory=list)
 
 
+def bedrock_claude_env(model: str) -> Dict[str, str]:
+    """The REVIEWER's backend: Claude on Bedrock directly (Opus 5.5), never Ergo, never a proxy."""
+    if ".anthropic.claude-" not in model:
+        raise ValueError(f"reviewer model {model!r} is not a Claude model")
+    return {"CLAUDE_CODE_USE_BEDROCK": "1", "ANTHROPIC_MODEL": model, "ANTHROPIC_SMALL_FAST_MODEL": model,
+            "ANTHROPIC_DEFAULT_OPUS_MODEL": model, "ANTHROPIC_DEFAULT_SONNET_MODEL": model,
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": model, "CLAUDE_CODE_SUBAGENT_MODEL": model,
+            "AWS_REGION": os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION", "us-west-2"),
+            "DISABLE_TELEMETRY": "1", "DISABLE_AUTOUPDATER": "1",
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
+
+
 class ClaudeRunner:
-    def __init__(self, cwd: str, proxy: "ergo_proxy.ErgoProxy", *, may_write: Callable[[str], bool],
-                 extra_env: Optional[Dict[str, str]] = None) -> None:
+    """Coder sessions go to Ergo through ``proxy``. Reviewer sessions pass ``bedrock_model`` instead."""
+
+    def __init__(self, cwd: str, proxy: Optional["ergo_proxy.ErgoProxy"], *, may_write: Callable[[str], bool],
+                 extra_env: Optional[Dict[str, str]] = None, bedrock_model: Optional[str] = None) -> None:
+        if (proxy is None) == (bedrock_model is None):
+            raise ValueError("exactly one backend: the Ergo proxy (coder) or a Bedrock Claude model (reviewer)")
         self.cwd = cwd
         self.proxy = proxy
+        self.bedrock_model = bedrock_model
         self.may_write = may_write
+        backend = bedrock_claude_env(bedrock_model) if bedrock_model else ergo_proxy.claude_env(proxy.key)
         self.env = {
-            **ergo_proxy.claude_env(proxy.key),
+            **backend,
             **(extra_env or {}),
             # The CLI's own process needs nothing from AWS (the proxy holds the Bedrock key). The
             # Bash/python it spawns runs repo code and must not inherit any credentials either.
@@ -44,7 +62,8 @@ class ClaudeRunner:
         }
 
     def run(self, prompt: str, *, system_append: str, max_turns: int = 60) -> RunResult:
-        self.proxy.ensure()
+        if self.proxy is not None:
+            self.proxy.ensure()
         return asyncio.run(self._run(prompt, system_append, max_turns))
 
     async def _run(self, prompt: str, system_append: str, max_turns: int) -> RunResult:
@@ -63,13 +82,14 @@ class ClaudeRunner:
                                            "permissionDecision": "deny",
                                            "permissionDecisionReason": reason}}
 
-        for var in ergo_proxy.BYPASS_VARS:      # the SDK merges env over os.environ
-            os.environ.pop(var, None)
+        if self.proxy is not None:
+            for var in ergo_proxy.BYPASS_VARS:  # the SDK merges env over os.environ
+                os.environ.pop(var, None)
         options = ClaudeAgentOptions(
             cwd=self.cwd,
             env=self.env,
-            model=ergo_proxy.MODEL,
-            settings=self.proxy.settings_path,
+            model=self.bedrock_model or ergo_proxy.MODEL,
+            settings=self.proxy.settings_path if self.proxy is not None else None,
             system_prompt={"type": "preset", "preset": "claude_code", "append": system_append},
             allowed_tools=guard.READ_TOOLS + guard.WRITE_TOOLS,
             disallowed_tools=guard.BLOCKED_TOOLS,

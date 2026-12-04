@@ -1,4 +1,4 @@
-"""run_issue end to end against a fake SCM and fake AWS, in a real temporary git repo."""
+"""The bridge end to end against a fake SCM and fake AWS, in a real temporary git repo (origin = bare repo)."""
 import json
 import os
 import subprocess
@@ -14,6 +14,10 @@ def sh(*args, cwd):
     subprocess.run(args, cwd=cwd, check=True, capture_output=True)
 
 
+def origin_git(origin, *args):
+    return subprocess.run(["git", "--git-dir", str(origin), *args], capture_output=True, text=True).stdout
+
+
 @pytest.fixture
 def repo(tmp_path, monkeypatch):
     origin, work = tmp_path / "origin.git", tmp_path / "work"
@@ -24,85 +28,217 @@ def repo(tmp_path, monkeypatch):
     sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init", cwd=work)
     sh("git", "push", "-q", "origin", "HEAD:main", cwd=work)
     monkeypatch.chdir(work)
+    for var in ("REVIEWER_RUNTIME_ARN", "AUTO_MERGE", "AGENT_FIX_USERS"):
+        monkeypatch.delenv(var, raising=False)
     return origin, work
 
 
 class FakeScm:
+    """Keeps MRs by source branch, the way GitLab/GitHub do (one open MR per branch)."""
     platform, change_word, default_branch, token = "gitlab", "merge request", "main", "tok-secret"
 
-    def __init__(self, origin):
-        self.origin, self.labels, self.comments, self.changes = str(origin), [], [], []
+    def __init__(self, origin, authors=None):
+        self.origin, self.labels, self.comments, self.mrs = str(origin), [], [], {}
+        self.notes, self.merged, self.authors, self.created_labels = [], [], authors or {}, []
+
+    def ensure_labels(self, labels=None):
+        self.created_labels += list(labels or {})
 
     def relabel(self, n, add, remove):
-        self.labels.append((tuple(add), tuple(remove)))
+        self.labels.append((n, tuple(add), tuple(remove)))
 
     def comment(self, n, body):
-        self.comments.append(body)
+        self.comments.append((n, body))
 
     def push_url(self):
         return self.origin
 
     def open_change(self, head, base, title, body, draft):
-        self.changes.append((head, base, title, draft, body))
-        return "https://example/mr/1"
+        old = self.mrs.get(head)
+        desc = body(old["description"] if old else "") if callable(body) else body
+        if old:
+            old["description"] = desc
+        else:
+            self.mrs[head] = {"number": 10 + len(self.mrs), "base": base, "title": title, "draft": draft,
+                              "description": desc}
+        return f"https://example/mr/{self.mrs[head]['number']}"
+
+    def agent_changes(self):
+        return [c for c in (board_poll._change(m["number"], head, m["base"], f"https://example/mr/{m['number']}",
+                                               m["title"], m["description"]) for head, m in self.mrs.items()) if c]
+
+    def find_change(self, head):
+        return next((c for c in self.agent_changes() if c["head"] == head), None)
+
+    def change_comments(self, number):
+        return [{"id": 900 + i, "author": "bot", "body": b, "created": "z"} for i, b in enumerate(self.notes)]
+
+    def comment_change(self, number, body):
+        self.notes.append(body)
+
+    def get(self, n):
+        return {"number": n, "title": f"issue {n}", "body": "", "labels": [], "url": "u",
+                "author": self.authors.get(n, "alice")}
+
+    def mark_ready(self, number):
+        pass
+
+    def merge(self, number, sha):
+        self.merged.append((number, sha))
 
     def run_url(self):
         return "https://example/job/1"
 
 
 class FakeAws:
-    def __init__(self, status, patch, tmp):
-        self.status, self.patch, self.tmp, self.uploaded, self.invoked = status, patch, tmp, {}, []
+    """Answers per job mode (read from the uploaded job.json). Coder jobs return the next patch."""
+
+    def __init__(self, *patches, status="changes", route=None, reviews=()):
+        self.patches, self.status, self.route, self.reviews = list(patches), status, route, list(reviews)
+        self.uploaded, self.invoked, self.jobs = {}, [], []
 
     def upload(self, local, key):
         self.uploaded[key] = open(local, "rb").read()
+        if key.endswith("job.json"):
+            self.jobs.append(json.loads(self.uploaded[key]))
 
     def download(self, key, local):
-        open(local, "w").write(self.patch)
+        # No commit series (result.mbox) from this fake: the bridge falls back to result.patch.
+        open(local, "w").write(self.patches.pop(0) if key.endswith("result.patch") else "")
 
-    def invoke(self, payload, session):
-        self.invoked.append(payload)
+    def invoke(self, payload, session, arn=""):
+        self.invoked.append({**payload, "arn": arn})
         return {"status": "accepted"}
 
     def wait_result(self, key, minutes):
-        return {"status": self.status, "files": ["a.txt"], "summary": "did it",
-                "verify": [{"cmd": "pytest", "rc": 0 if self.status == "changes" else 1, "seconds": 1, "tail": "boom"}],
-                "usecase": "demo", "param": "07"}
+        mode = self.jobs[-1]["mode"]
+        if mode == "classify":
+            return {"status": "classified", **self.route}
+        if mode == "review":
+            return {"status": "reviewed", "model": "opus", **self.reviews.pop(0)}
+        uc = (self.jobs[-1].get("labels") or ["usecase:demo-app"])[0].split(":", 1)[1]
+        return {"status": self.status, "files": ["a.txt"], "summary": "did it", "usecase": uc,
+                "commits": ["Add train step log", "Add eval script"],
+                "verify": [{"cmd": "pytest", "rc": 0 if self.status == "changes" else 1, "seconds": 1, "tail": "boom"}]}
 
 
-PATCH = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-one\n+two\n"
-ISSUE = {"number": 3, "title": "Change a", "body": "panel: 07", "labels": ["In Progress"], "url": "u"}
+def patch(path, old, new):
+    if old is None:
+        return f"diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1 @@\n+{new}\n"
+    return f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-{old}\n+{new}\n"
 
 
-def test_success_pushes_branch_opens_change_and_moves_issue(repo, tmp_path, monkeypatch):
+ISSUE = {"number": 3, "title": "Change a", "body": "panel: 07", "labels": ["In Progress", "Usecase: Demo App"],
+         "url": "u", "author": "alice"}
+
+
+# ---------------------------------------------------------------- use case -> branch
+
+def test_label_names_the_usecase_branch_and_mr(repo):
     origin, _ = repo
-    monkeypatch.setenv("AGENT_JOBS_BUCKET", "bkt")
-    scm, aws = FakeScm(origin), FakeAws("changes", PATCH, tmp_path)
-    assert board_poll.run_issue(scm, ISSUE, aws) == "https://example/mr/1"
-    show = subprocess.run(["git", "--git-dir", str(origin), "show", "agent/issue-3:a.txt"],
-                          capture_output=True, text=True).stdout
-    assert show == "two\n"
-    head, base, title, draft, body = scm.changes[0]
-    assert (head, base, draft) == ("agent/issue-3", "main", False) and "Resolves #3" in body
-    assert scm.labels[-1] == (("Agent Review",), ("Agent Running", "In Progress"))
-    job = json.loads(aws.uploaded[next(k for k in aws.uploaded if k.endswith("job.json"))])
-    assert job["issue_iid"] == 3 and "tok-secret" not in json.dumps(job)
-    assert set(aws.invoked[0]) == {"job_id", "bucket", "prefix", "runtime_arn"}
+    scm, aws = FakeScm(origin), FakeAws(patch("a.txt", "one", "two"))
+    assert board_poll.run_issue(scm, ISSUE, aws) == "https://example/mr/10"
+    assert origin_git(origin, "show", "agent/3-demo-app:a.txt") == "two\n"
+    mr = scm.mrs["agent/3-demo-app"]
+    assert mr["base"] == "main" and mr["draft"] is False and "Resolves #3" in mr["description"]
+    assert (3, ("usecase:demo-app",), ()) in scm.labels                    # canonical label added
+    assert scm.labels[-1] == (3, ("Agent Review",), ("Agent Running", "In Progress"))
+    job = aws.jobs[0]
+    assert job["mode"] == "issue" and job["labels"][0] == "usecase:demo-app" and "Usecase: Demo App" not in job["labels"]
+    assert "tok-secret" not in json.dumps(job)
+    assert {k for k in aws.invoked[0] if k != "arn"} == {"job_id", "bucket", "prefix", "runtime_arn"}
 
 
-def test_failed_verify_opens_draft(repo, tmp_path, monkeypatch):
+def test_unlabelled_issue_is_routed_by_ergo_then_labelled(repo):
+    origin, _ = repo
+    route = {"usecase": "cloudfront-sample-app", "new": True, "reason": "a new static site"}
+    scm, aws = FakeScm(origin), FakeAws(patch("site.txt", None, "hi"), route=route)
+    board_poll.run_issue(scm, {**ISSUE, "labels": ["In Progress"], "body": "Build a CloudFront site"}, aws)
+    assert [j["mode"] for j in aws.jobs] == ["classify", "issue"]
+    assert "usecase:cloudfront-sample-app" in scm.created_labels
+    assert any("**new** use case `cloudfront-sample-app`" in body for _, body in scm.comments)
+    assert aws.jobs[1]["labels"][0] == "usecase:cloudfront-sample-app"
+    assert origin_git(origin, "show", "agent/3-cloudfront:site.txt") == "hi\n"
+
+
+def test_branch_name_is_issue_plus_six_chars_of_the_usecase():
+    assert board_poll.branch_name(42, "cloudfront-sample-app") == "agent/42-cloudfront"
+    assert board_poll.branch_name(42, "pytorch-with-ray-on-eks-trainium") == "agent/42-pytorch-with"
+    assert board_poll.branch_name(7, "static-site") == "agent/7-static-site"     # fits: kept whole
+    assert board_poll.branch_name(8, "observability-dashboards") == "agent/8-observabilit"  # one long word: cut
+    assert board_poll.branch_name(9, "ab-cd-ef-gh-ij") == "agent/9-ab-cd-ef-gh"
+
+
+def test_every_issue_gets_its_own_branch_and_mr(repo, tmp_path):
+    origin, work = repo
+    # The use case exists on main, so two issues of it run independently.
+    (work / "usecases/demo-app").mkdir(parents=True)
+    (work / "usecases/demo-app/usecase.yaml").write_text("name: demo-app\n")
+    sh("git", "add", "-A", cwd=work)
+    sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "uc", cwd=work)
+    sh("git", "push", "-q", "origin", "HEAD:main", cwd=work)
+    scm = FakeScm(origin)
+    aws = FakeAws(patch("a.txt", "one", "two"), patch("b.txt", None, "more"))
+    board_poll.run_issue(scm, ISSUE, aws)
+    board_poll.run_issue(scm, {**ISSUE, "number": 4, "title": "Add b"}, aws)
+    assert set(scm.mrs) == {"agent/3-demo-app", "agent/4-demo-app"}
+    assert origin_git(origin, "show", "agent/4-demo-app:a.txt") == "one\n"         # started from main, not #3
+    assert "Resolves #4" in scm.mrs["agent/4-demo-app"]["description"]
+    assert scm.find_change("agent/4-demo-app")["usecase"] == "demo-app"            # full name kept in the MR
+
+
+def test_sub_task_commits_are_listed_in_the_mr(repo):
     origin, _ = repo
     scm = FakeScm(origin)
-    board_poll.run_issue(scm, ISSUE, FakeAws("changes_unverified", PATCH, tmp_path))
-    assert scm.changes[0][3] is True and "❌" in scm.changes[0][4]
+    board_poll.run_issue(scm, ISSUE, FakeAws(patch("a.txt", "one", "two")))
+    assert "1. Add train step log\n1. Add eval script" in scm.mrs["agent/3-demo-app"]["description"]
 
 
-def test_no_changes_marks_failed(repo, tmp_path):
+def test_retry_of_the_same_issue_reuses_its_mr(repo):
+    origin, _ = repo
+    scm = FakeScm(origin)
+    aws = FakeAws(patch("a.txt", "one", "two"), patch("a.txt", "one", "again"))
+    board_poll.run_issue(scm, ISSUE, aws)
+    board_poll.run_issue(scm, ISSUE, aws)
+    assert list(scm.mrs) == ["agent/3-demo-app"]
+    assert origin_git(origin, "show", "agent/3-demo-app:a.txt") == "again\n"
+
+
+def test_second_issue_of_a_new_usecase_waits_for_the_first(repo, monkeypatch):
+    origin, _ = repo
+    scm = FakeScm(origin)
+    aws = FakeAws(patch("a.txt", "one", "two"))
+    board_poll.run_issue(scm, ISSUE, aws)                                   # #3 is creating demo-app
+    second = {**ISSUE, "number": 4, "title": "More"}
+    assert board_poll.run_issue(scm, second, aws) == board_poll.DEFERRED
+    assert len(aws.jobs) == 1                                               # nothing dispatched for #4
+    assert (4, ("Agent Waiting",), ("Agent Running",)) in scm.labels
+    assert any(n == 4 and "being created by #3" in b for n, b in scm.comments)
+    # Already marked waiting: no second comment on the next poll.
+    count = len(scm.comments)
+    board_poll.run_issue(scm, {**second, "labels": second["labels"] + ["Agent Waiting"]}, aws)
+    assert len(scm.comments) == count
+    # #3's MR closes (or merges): #4 runs.
+    scm.mrs.clear()
+    aws.patches.append(patch("a.txt", "one", "four"))
+    assert board_poll.run_issue(scm, second, aws) != board_poll.DEFERRED
+    assert "agent/4-demo-app" in scm.mrs
+
+
+def test_failed_verify_opens_draft(repo):
+    origin, _ = repo
+    scm = FakeScm(origin)
+    board_poll.run_issue(scm, ISSUE, FakeAws(patch("a.txt", "one", "two"), status="changes_unverified"))
+    mr = scm.mrs["agent/3-demo-app"]
+    assert mr["draft"] is True and "❌" in mr["description"]
+
+
+def test_no_changes_marks_failed(repo):
     origin, _ = repo
     scm = FakeScm(origin)
     with pytest.raises(RuntimeError):
-        board_poll.run_issue(scm, ISSUE, FakeAws("no_changes", "", tmp_path))
-    assert scm.labels[-1] == (("Agent Failed",), ("Agent Running", "In Progress")) and not scm.changes
+        board_poll.run_issue(scm, ISSUE, FakeAws(status="no_changes"))
+    assert scm.labels[-1] == (3, ("Agent Failed",), ("Agent Running", "In Progress")) and not scm.mrs
 
 
 def test_base_branch_override():
@@ -110,6 +246,32 @@ def test_base_branch_override():
         default_branch = "main"
     assert board_poll.base_branch(S(), {"body": "base: usecase/x\n"}) == "usecase/x"
     assert board_poll.base_branch(S(), {"body": "nothing"}) == "main"
+
+
+@pytest.mark.parametrize("labels,body,want", [
+    (["Usecase: CloudFront Sample App"], "", "cloudfront-sample-app"),
+    (["usecase:demo"], "", "demo"), (["use-case: Demo"], "", "demo"),
+    ([], "Some text\n**Usecase:** `cloudfront-sample-app`\n", "cloudfront-sample-app"),
+    ([], "**Use case**: CloudFront Sample App\n", "cloudfront-sample-app"),
+    (["In Progress"], "no use case here", None),
+])
+def test_usecase_of(labels, body, want):
+    assert board_poll.usecase_of({"labels": labels, "body": body}) == want
+
+
+@pytest.mark.parametrize("bad", ["issue-12", "x", "!!!"])
+def test_slug_rejects_unusable_names(bad):
+    with pytest.raises(ValueError):
+        board_poll.slug(bad)
+
+
+def test_change_parsing():
+    assert board_poll._change(1, "feature/x", "main", "u", "t", "Resolves #3") is None
+    assert board_poll._change(1, "agent/demo", "main", "u", "t", "") is None
+    c = board_poll._change(1, "agent/42-cloudfront", "main", "u", "t",
+                           f"Resolves #42 <!-- {board_poll.USECASE_MARK}cloudfront-sample-app -->")
+    assert c["issues"] == [42] and c["issue"] == 42 and c["usecase"] == "cloudfront-sample-app"
+    assert board_poll._change(1, "agent/issue-7", "main", "u", "t", "")["issues"] == [7]      # older branches
 
 
 # ---------------------------------------------------------------- /fix on the agent's MR / PR
@@ -124,23 +286,14 @@ def test_fix_request(body, ask):
 
 
 class FixScm(FakeScm):
-    def __init__(self, origin, comments, issue_author="alice"):
-        super().__init__(origin)
-        self._comments, self.issue_author, self.change_notes = comments, issue_author, []
-
-    def agent_changes(self):
-        return [{"number": 11, "head": "agent/issue-3", "base": "main", "url": "https://example/mr/11",
-                 "issue": 3, "description": "prev report"}]
+    def __init__(self, origin, comments, authors=None):
+        super().__init__(origin, authors)
+        self._comments = comments
+        self.mrs["agent/3-demo-app"] = {"number": 11, "base": "main", "title": "demo-app: x", "draft": False,
+                                      "description": "Resolves #3\nprev report"}
 
     def change_comments(self, number):
-        return self._comments + [{"id": 900 + i, "author": "bot", "body": b, "created": "z"}
-                                 for i, b in enumerate(self.change_notes)]
-
-    def comment_change(self, number, body):
-        self.change_notes.append(body)
-
-    def get(self, n):
-        return {**ISSUE, "author": self.issue_author}
+        return self._comments + super().change_comments(number)
 
 
 def c(i, author, body, created="2026-12-04T00:00:0%d"):
@@ -153,44 +306,146 @@ def test_pending_fixes_only_issue_author_and_only_once(repo):
                           c(3, "alice", "looks good"), c(4, "alice", "/fix also log the step")])
     todo = board_poll.pending_fixes(scm)
     assert [f["ask"] for f in todo] == ["use 4 workers", "also log the step"]
-    assert any("mallory" in n and "ignored" in n for n in scm.change_notes)        # told, not obeyed
-    # Once the agent has acknowledged a comment (hidden marker), it is never picked up again.
-    scm.change_notes.append(f"🤖 Working on this `/fix` <!-- {board_poll.FIX_MARK}1 -->")
+    assert any("mallory" in n and "ignored" in n for n in scm.notes)            # told, not obeyed
+    scm.notes.append(f"🤖 Working on this `/fix` <!-- {board_poll.FIX_MARK}1 -->")
     assert [f["ask"] for f in board_poll.pending_fixes(scm)] == ["also log the step"]
-    assert not any(f["comment"]["author"] == "mallory" for f in board_poll.pending_fixes(scm))
 
 
 def test_extra_fix_users(repo, monkeypatch):
     origin, _ = repo
     monkeypatch.setenv("AGENT_FIX_USERS", "Bob, carol")
-    scm = FixScm(origin, [c(1, "bob", "/fix tweak")])
+    scm = FixScm(origin, [c(1, "carol", "/fix tweak")])
     assert [f["ask"] for f in board_poll.pending_fixes(scm)] == ["tweak"]
 
 
-def test_run_fix_pushes_a_new_commit_on_the_same_branch(repo, tmp_path):
-    origin, work = repo
-    # The agent's branch already exists with the first run's work.
-    sh("git", "checkout", "-q", "-b", "agent/issue-3", cwd=work)
-    (work / "a.txt").write_text("two\n")
+def _push_branch(work, branch, text):
+    sh("git", "checkout", "-q", "-b", branch, cwd=work)
+    (work / "a.txt").write_text(text)
     sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "first run", cwd=work)
-    sh("git", "push", "-q", "origin", "agent/issue-3", cwd=work)
+    sh("git", "push", "-q", "origin", branch, cwd=work)
     sh("git", "checkout", "-q", "main", cwd=work)
-    first = subprocess.run(["git", "--git-dir", str(origin), "rev-parse", "agent/issue-3"],
-                           capture_output=True, text=True).stdout.strip()
 
+
+def test_run_fix_pushes_a_new_commit_on_the_same_branch(repo):
+    origin, work = repo
+    _push_branch(work, "agent/3-demo-app", "two\n")
+    first = origin_git(origin, "rev-parse", "agent/3-demo-app").strip()
     scm = FixScm(origin, [c(1, "alice", "/fix make it three"), c(2, "alice", "nit: style")])
-    patch = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-two\n+three\n"
-    aws = FakeAws("changes", patch, tmp_path)
-    fix = board_poll.pending_fixes(scm)[0]
-    board_poll.run_fix(scm, fix, aws)
+    aws = FakeAws(patch("a.txt", "two", "three"))
+    board_poll.run_fix(scm, board_poll.pending_fixes(scm)[0], aws)
 
-    log = subprocess.run(["git", "--git-dir", str(origin), "log", "--format=%H %s", "agent/issue-3"],
-                         capture_output=True, text=True).stdout.splitlines()
-    assert log[1].startswith(first) and "Address /fix on #3" in log[0]       # fast-forward, not a rewrite
-    assert subprocess.run(["git", "--git-dir", str(origin), "show", "agent/issue-3:a.txt"],
-                          capture_output=True, text=True).stdout == "three\n"
-    job = json.loads(aws.uploaded[next(k for k in aws.uploaded if k.endswith("job.json"))])
+    log = origin_git(origin, "log", "--format=%H %s", "agent/3-demo-app").splitlines()
+    assert log[1].startswith(first) and "Address /fix on #3" in log[0]          # fast-forward, not a rewrite
+    assert origin_git(origin, "show", "agent/3-demo-app:a.txt") == "three\n"
+    job = aws.jobs[0]
     assert job["mode"] == "fix" and job["fix_request"] == "make it three"
     assert [r["body"] for r in job["review_comments"]] == ["nit: style"]
-    assert f"{board_poll.FIX_MARK}1" in scm.change_notes[0] and "Pushed a new commit" in scm.change_notes[-1]
-    assert not scm.changes                                                     # no second MR
+    assert f"{board_poll.FIX_MARK}1" in scm.notes[0] and "Pushed new commit" in scm.notes[-1]
+    assert len(scm.mrs) == 1                                                    # same PR, no new one
+
+
+# ---------------------------------------------------------------- Opus review + auto-merge
+
+APPROVE = {"decision": "approve", "summary": "good", "findings": [], "verify": [{"cmd": "pytest", "rc": 0}]}
+CHANGES = {"decision": "request_changes", "summary": "missing test",
+           "findings": [{"severity": "major", "file": "a.txt", "line": 1, "issue": "no test", "fix": "add one"}],
+           "verify": [{"cmd": "pytest", "rc": 0}]}
+
+
+def test_review_approves_and_auto_merges_the_reviewed_sha(repo, monkeypatch):
+    origin, _ = repo
+    monkeypatch.setenv("REVIEWER_RUNTIME_ARN", "arn:reviewer")
+    monkeypatch.setenv("AUTO_MERGE", "1")
+    scm, aws = FakeScm(origin), FakeAws(patch("a.txt", "one", "two"), reviews=[APPROVE])
+    board_poll.run_issue(scm, ISSUE, aws)
+    sha = origin_git(origin, "rev-parse", "agent/3-demo-app").strip()
+    assert scm.merged == [(10, sha)]
+    review_job = aws.jobs[1]
+    assert review_job["mode"] == "review" and "+two" in review_job["diff"] and aws.invoked[1]["arn"] == "arn:reviewer"
+    assert any("Review by Claude Opus 5.5: ✅ Approved" in n for n in scm.notes)
+
+
+def test_review_changes_go_back_to_ergo_then_merge(repo, monkeypatch):
+    origin, _ = repo
+    monkeypatch.setenv("REVIEWER_RUNTIME_ARN", "arn:reviewer")
+    monkeypatch.setenv("AUTO_MERGE", "1")
+    scm = FakeScm(origin)
+    aws = FakeAws(patch("a.txt", "one", "two"), patch("t.txt", None, "test"), reviews=[CHANGES, APPROVE])
+    board_poll.run_issue(scm, ISSUE, aws)
+    assert [j["mode"] for j in aws.jobs] == ["issue", "review", "fix", "review"]
+    assert "no test" in aws.jobs[2]["fix_request"] and aws.invoked[2]["arn"] == ""   # the fix ran on Ergo
+    assert scm.merged and scm.merged[0][1] == origin_git(origin, "rev-parse", "agent/3-demo-app").strip()
+
+
+@pytest.mark.parametrize("value,on", [(None, True), ("1", True), ("true", True), ("0", False),
+                                      ("false", False), ("OFF", False)])
+def test_auto_merge_switch_defaults_on(monkeypatch, value, on):
+    if value is None:
+        monkeypatch.delenv("AUTO_MERGE", raising=False)
+    else:
+        monkeypatch.setenv("AUTO_MERGE", value)
+    assert board_poll.auto_merge_enabled() is on
+
+
+def test_auto_merge_off_leaves_approved_mr_to_a_human(repo, monkeypatch):
+    origin, _ = repo
+    monkeypatch.setenv("REVIEWER_RUNTIME_ARN", "arn:reviewer")
+    monkeypatch.setenv("AUTO_MERGE", "0")
+    scm = FakeScm(origin)
+    board_poll.run_issue(scm, ISSUE, FakeAws(patch("a.txt", "one", "two"), reviews=[APPROVE]))
+    assert not scm.merged and any("AUTO_MERGE is off" in n for n in scm.notes)
+
+
+# ---------------------------------------------------------------- merge conflicts: always a human's job
+
+def _commit_push(work, branch, path, text, msg):
+    sh("git", "checkout", "-q", branch, cwd=work)
+    (work / path).write_text(text)
+    sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", msg, cwd=work)
+    sh("git", "push", "-q", "origin", branch, cwd=work)
+
+
+def _conflicting_mr(origin, work):
+    sh("git", "branch", "agent/3-demo-app", "main", cwd=work)
+    _commit_push(work, "agent/3-demo-app", "a.txt", "agent\n", "agent change")
+    _commit_push(work, "main", "a.txt", "human\n", "someone else changed a.txt on main")
+    scm = FakeScm(origin)
+    scm.mrs["agent/3-demo-app"] = {"number": 10, "base": "main", "title": "t", "draft": False,
+                                   "description": "Resolves #3"}
+    return scm
+
+
+def test_merge_conflicts_detects_and_lists_files(repo):
+    origin, work = repo
+    _conflicting_mr(origin, work)
+    assert board_poll.merge_conflicts("main", "agent/3-demo-app") == ["a.txt"]
+    sh("git", "branch", "agent/4-demo-app", "main", cwd=work)
+    _commit_push(work, "agent/4-demo-app", "a.txt", "human\nmore\n", "clean")
+    assert board_poll.merge_conflicts("main", "agent/4-demo-app") == []
+
+
+def test_conflict_goes_to_a_human_no_review_no_merge(repo, monkeypatch):
+    origin, work = repo
+    monkeypatch.setenv("REVIEWER_RUNTIME_ARN", "arn:reviewer")
+    monkeypatch.setenv("AUTO_MERGE", "1")
+    scm = _conflicting_mr(origin, work)
+    aws = FakeAws(reviews=[APPROVE])
+    assert board_poll.review_loop(scm, aws, ISSUE, "agent/3-demo-app", "main", {"status": "changes"}) == "merge_conflict"
+    assert not aws.jobs and not scm.merged                                 # Opus not asked, nothing merged
+    assert "a human needs to resolve it" in scm.notes[-1] and "`a.txt`" in scm.notes[-1]
+    assert (3, ("Merge Conflict",), ()) in scm.labels
+    # Next poll, same head: no second comment.
+    board_poll.review_loop(scm, aws, ISSUE, "agent/3-demo-app", "main", {"status": "changes"})
+    assert len(scm.notes) == 1
+
+
+def test_resolved_conflict_clears_the_label(repo):
+    origin, work = repo
+    scm = FakeScm(origin)
+    sh("git", "branch", "agent/3-demo-app", "main", cwd=work)
+    _commit_push(work, "agent/3-demo-app", "a.txt", "fine\n", "agent change")
+    scm.mrs["agent/3-demo-app"] = {"number": 10, "base": "main", "title": "t", "draft": False,
+                                   "description": "Resolves #3"}
+    board_poll.review_loop(scm, FakeAws(), {**ISSUE, "labels": ISSUE["labels"] + ["Merge Conflict"]},
+                           "agent/3-demo-app", "main", {"status": "changes"})
+    assert (3, (), ("Merge Conflict",)) in scm.labels

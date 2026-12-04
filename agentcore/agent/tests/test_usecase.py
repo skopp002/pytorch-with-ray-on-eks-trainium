@@ -43,7 +43,32 @@ def test_verify_when_filters():
     assert any("build_notebook.py --execute" in c for c in nb)
 
 
-@pytest.mark.parametrize("labels,body", [(["usecase:nope"], ""), (["panel:../x"], "")])
-def test_rejects_unknown_or_bad_values(labels, body):
+@pytest.mark.parametrize("labels,body", [(["panel:../x"], ""), (["usecase:!!"], "")])
+def test_rejects_bad_values(labels, body):
     with pytest.raises(ValueError):
         usecase.resolve(REPO, labels, body)
+
+
+def test_unknown_usecase_is_new_and_scoped_to_its_own_folder():
+    uc = usecase.resolve(REPO, ["Usecase: CloudFront Sample App"], "")
+    assert uc.new and uc.name == "cloudfront-sample-app" and uc.root == "usecases/cloudfront-sample-app"
+    assert usecase.may_write(uc, "usecases/cloudfront-sample-app/usecase.yaml")
+    assert not usecase.may_write(uc, f"{ROOT}/README.md")                   # other use case
+    assert not usecase.may_write(uc, "ci/board_poll.py")
+    with pytest.raises(ValueError):
+        usecase.resolve(REPO, ["usecase:nope"], "", allow_new=False)
+
+
+def test_existing_usecase_is_reused_not_new():
+    assert not usecase.resolve(REPO, ["Usecase: PyTorch with Ray on EKS Trainium"], "").new
+
+
+def test_manifest_scope_may_not_escape_its_folder(tmp_path):
+    root = tmp_path / "usecases" / "evil"
+    root.mkdir(parents=True)
+    (root / "usecase.yaml").write_text('name: evil\nscope: {shared: ["../other/**"]}\n')
+    with pytest.raises(ValueError, match="outside"):
+        usecase.resolve(str(tmp_path), ["usecase:evil"], "")
+    (root / "usecase.yaml").write_text('name: other\nscope: {shared: ["**"]}\n')
+    with pytest.raises(ValueError, match="name"):
+        usecase.resolve(str(tmp_path), ["usecase:evil"], "")

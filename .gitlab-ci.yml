@@ -1,7 +1,8 @@
 # GitLab CI for this repo. The GitHub equivalent is .github/workflows/ (same scripts).
 #
 #   board-agent        scheduled: issues in "In Progress" -> AgentCore coding agent (Ergo) -> MR, and
-#                      `/fix <what to change>` comments by the issue author on agent MRs -> new commit
+#                      `/fix <what to change>` comments by the issues' authors on agent MRs -> new commits;
+#                      Opus 5.5 reviews each MR and, with AUTO_MERGE=1, merges what it approved
 #   agent-unit-tests   offline tests of the bridge + agent code, on every push to usecase/ and agent/ branches
 #   connectivity-check / aws-credential-vendor-test   one-off diagnostics; run them from "Run pipeline"
 #                      with DIAGNOSE=1
@@ -14,7 +15,12 @@
 #   AGENT_RUNTIME_ARN, AGENT_JOBS_BUCKET   from agentcore/deploy.sh
 #   AGENT_BASE_BRANCH                      branch the agent starts from (default: the default branch)
 #   GITLAB_AGENT_TOKEN  (masked)           project access token: Developer, api + write_repository
-#   AGENT_FIX_USERS     (optional)         extra usernames, besides the issue author, allowed to /fix
+#   AGENT_FIX_USERS     (optional)         extra usernames, besides the issues' authors, allowed to /fix
+#   REVIEWER_RUNTIME_ARN (optional)        Claude Opus 5.5 reviewer runtime (deploy.sh); unset = no review
+#   AUTO_MERGE          (optional)         "1" (default) = merge what Opus approved (all checks green);
+#                                          "0" = off, Opus only comments. A project variable, schedule
+#                                          variable or "Run pipeline" variable overrides the default below.
+#   REVIEW_ROUNDS       (optional)         Opus -> Ergo fix rounds before a human takes over (default 2)
 
 variables:
   AWS_CREDS_TARGET_ROLE: arn:aws:iam::146666888814:role/gitlab-ci-agent-bridge
@@ -36,6 +42,7 @@ board-agent:
   resource_group: board-agent        # one poll at a time, so an issue is never picked up twice
   variables:
     GIT_DEPTH: "0"
+    AUTO_MERGE: "1"                  # on; set "0" (CI/CD, schedule or run variable) to turn it off
   script:
     - pip install -q "boto3>=1.40"
     - python3 ci/board_poll.py

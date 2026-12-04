@@ -20,7 +20,8 @@
 set -euo pipefail
 
 ACCOUNT="" REGION="us-west-2" BRIDGE_ROLE="gitlab-ci-agent-bridge" GITHUB_REPO="" PLAN=0 SKIP_BUILD=0
-NAME="board-agent" RUNTIME_NAME="board_agent"
+NAME="board-agent" RUNTIME_NAME="board_agent" REVIEWER_NAME="board_reviewer"
+REVIEW_MODEL="global.anthropic.claude-opus-5-5"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --account) ACCOUNT="$2"; shift 2;;
@@ -49,7 +50,7 @@ text = open(sys.argv[1]).read()
 print(re.sub(r"\{\{([A-Z_]+)\}\}", lambda m: os.environ[m.group(1)], text))
 PY
 }
-export ACCOUNT REGION BUCKET ECR_REPO NAME RUNTIME_NAME GITHUB_REPO
+export ACCOUNT REGION BUCKET ECR_REPO NAME RUNTIME_NAME REVIEWER_NAME GITHUB_REPO
 do_() { if [[ $PLAN == 1 ]]; then echo "   [plan] $*" >&2; else "$@"; fi; }
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
 
@@ -81,8 +82,9 @@ ensure_role() {  # ensure_role <name> <trust-template> <policy-name> <policy-tem
   fi
   do_ aws iam put-role-policy --role-name "$1" --policy-name "$3" --policy-document "file://$TMP/policy.json"
 }
-echo "== 3. IAM roles $NAME-runtime, $NAME-codebuild"
-ensure_role "$NAME-runtime" runtime-trust.json "$NAME-runtime" runtime-policy.json
+echo "== 3. IAM roles $NAME-runtime (Ergo only), $NAME-reviewer (Opus only), $NAME-codebuild"
+ensure_role "$NAME-runtime" runtime-trust.json "$NAME-runtime" runtime-policy.json          # coder: Ergo only
+ensure_role "$NAME-reviewer" runtime-trust.json "$NAME-reviewer" reviewer-policy.json       # reviewer: Opus only
 ensure_role "$NAME-codebuild" codebuild-trust.json "$NAME-codebuild" codebuild-policy.json
 RUNTIME_ROLE_ARN="arn:aws:iam::$ACCOUNT:role/$NAME-runtime"
 [[ $PLAN == 1 ]] || sleep 10   # IAM propagation before CodeBuild/AgentCore assume the new roles
@@ -132,32 +134,39 @@ if [[ $PLAN == 0 ]]; then   # AgentCore Runtime caps images at 2048 MB (fixed qu
   (( MB <= 2048 )) || { echo "!! image too large for AgentCore Runtime; slim agentcore/agent/Dockerfile" >&2; exit 1; }
 fi
 
-echo "== 6. AgentCore runtime $RUNTIME_NAME"
-runtime_id() {  # the id of $RUNTIME_NAME, or empty. (--query --output text runs per page: don't.)
-  aws bedrock-agentcore-control list-agent-runtimes --output json | python3 -c \
+echo "== 6. AgentCore runtimes $RUNTIME_NAME (coder, Ergo) and $REVIEWER_NAME (reviewer, Opus 5.5)"
+runtime_id() {  # runtime_id <name>: its id, or empty. (--query --output text runs per page: don't.)
+  aws bedrock-agentcore-control list-agent-runtimes --output json | WANT="$1" python3 -c \
     'import json,os,sys; print(next((r["agentRuntimeId"] for r in json.load(sys.stdin).get("agentRuntimes", [])
-      if r["agentRuntimeName"] == os.environ["RUNTIME_NAME"]), ""))'
+      if r["agentRuntimeName"] == os.environ["WANT"]), ""))'
 }
 ARTIFACT="{\"containerConfiguration\":{\"containerUri\":\"$IMAGE\"}}"
-ENVVARS="{\"JOBS_BUCKET\":\"$BUCKET\",\"ERGO_REGION\":\"$REGION\",\"ERGO_MODEL_ID\":\"global.amazon.ergo-1.0\",\"LOG_LEVEL\":\"INFO\"}"
 LIFE='{"idleRuntimeSessionTimeout":900,"maxLifetime":28800}'
-RID=$(runtime_id)
-if [[ -z "$RID" ]]; then
-  do_ aws bedrock-agentcore-control create-agent-runtime --agent-runtime-name "$RUNTIME_NAME" \
-    --description "Board agent: Claude Code on Amazon Ergo 1.0; issues in In Progress -> MR/PR" \
-    --agent-runtime-artifact "$ARTIFACT" --role-arn "$RUNTIME_ROLE_ARN" --network-configuration networkMode=PUBLIC \
-    --lifecycle-configuration "$LIFE" --environment-variables "$ENVVARS" >/dev/null
-  RID=$(runtime_id)
-else
-  do_ aws bedrock-agentcore-control update-agent-runtime --agent-runtime-id "$RID" \
-    --agent-runtime-artifact "$ARTIFACT" --role-arn "$RUNTIME_ROLE_ARN" --network-configuration networkMode=PUBLIC \
-    --lifecycle-configuration "$LIFE" --environment-variables "$ENVVARS" >/dev/null
-fi
-RUNTIME_ARN="arn:aws:bedrock-agentcore:$REGION:$ACCOUNT:runtime/${RID:-<id after create>}"
-echo "   $RUNTIME_ARN"
+ensure_runtime() {  # ensure_runtime <name> <role-arn> <env-json> <description>; prints the ARN
+  local id; id=$(runtime_id "$1")
+  if [[ -z "$id" ]]; then
+    do_ aws bedrock-agentcore-control create-agent-runtime --agent-runtime-name "$1" --description "$4" \
+      --agent-runtime-artifact "$ARTIFACT" --role-arn "$2" --network-configuration networkMode=PUBLIC \
+      --lifecycle-configuration "$LIFE" --environment-variables "$3" >/dev/null
+    id=$(runtime_id "$1")
+  else
+    do_ aws bedrock-agentcore-control update-agent-runtime --agent-runtime-id "$id" \
+      --agent-runtime-artifact "$ARTIFACT" --role-arn "$2" --network-configuration networkMode=PUBLIC \
+      --lifecycle-configuration "$LIFE" --environment-variables "$3" >/dev/null
+  fi
+  echo "arn:aws:bedrock-agentcore:$REGION:$ACCOUNT:runtime/${id:-<id after create>}"
+}
+RUNTIME_ARN=$(ensure_runtime "$RUNTIME_NAME" "$RUNTIME_ROLE_ARN" \
+  "{\"AGENT_ROLE\":\"coder\",\"JOBS_BUCKET\":\"$BUCKET\",\"ERGO_REGION\":\"$REGION\",\"ERGO_MODEL_ID\":\"global.amazon.ergo-1.0\",\"LOG_LEVEL\":\"INFO\"}" \
+  "Board agent coder: Claude Code on Amazon Ergo 1.0 writes the code")
+REVIEWER_ARN=$(ensure_runtime "$REVIEWER_NAME" "arn:aws:iam::$ACCOUNT:role/$NAME-reviewer" \
+  "{\"AGENT_ROLE\":\"reviewer\",\"JOBS_BUCKET\":\"$BUCKET\",\"REVIEW_MODEL_ID\":\"$REVIEW_MODEL\",\"AWS_REGION\":\"$REGION\",\"LOG_LEVEL\":\"INFO\"}" \
+  "Board agent reviewer: Claude Opus 5.5 reviews (read-only) and decides merge")
+echo "   coder    $RUNTIME_ARN"
+echo "   reviewer $REVIEWER_ARN"
 
 echo "== 7. CI role permissions (inline policy board-agent-bridge)"
-export RUNTIME_ARN
+export RUNTIME_ARN REVIEWER_ARN
 render "$HERE/iam/bridge-policy.json" > "$TMP/bridge.json"
 if [[ -n "$GITHUB_REPO" ]]; then
   BRIDGE_ROLE="$NAME-github"
@@ -174,7 +183,9 @@ fi
 cat <<EOF
 
 == Done. Set these CI/CD variables (not secret; leave "Protect variable" unticked):
-   AGENT_RUNTIME_ARN = $RUNTIME_ARN
+   AGENT_RUNTIME_ARN    = $RUNTIME_ARN
+   REVIEWER_RUNTIME_ARN = $REVIEWER_ARN
+   AUTO_MERGE           = 1   (optional; default 1 = merge what Opus approved with every check green, 0 = off)
    AGENT_JOBS_BUCKET = $BUCKET
    AGENT_BASE_BRANCH = <branch the agent starts from, e.g. main>
    GitLab: also GITLAB_AGENT_TOKEN (masked) and a pipeline schedule; see agentcore/README.md
