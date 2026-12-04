@@ -245,7 +245,8 @@ def run(job: Dict[str, Any], *, fetch: Callable[[str, str], None], put: Callable
     base = os.path.join(WORK, jid)
     os.makedirs(base, exist_ok=True)
     result: Dict[str, Any] = {"job_id": jid, "status": "error", "summary": "", "files": [],
-                              "reverted": [], "verify": [], "setup": [], "denied": []}
+                              "reverted": [], "verify": [], "setup": [], "denied": [],
+                              "model": os.environ.get("ERGO_MODEL_ID", "global.amazon.ergo-1.0")}
     patch_path = os.path.join(base, "result.patch")
     mbox_path = os.path.join(base, "result.mbox")      # the commit series (git format-patch)
     open(patch_path, "w").close()

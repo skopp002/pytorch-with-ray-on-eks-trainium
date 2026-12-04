@@ -8,11 +8,14 @@ What can you build with **Amazon Ergo 1.0**? This repo answers by building thing
    **Claude Opus 5.5** reviews it read-only, and merges it when it approves and every check passes.
 2. **Use cases**: self-contained, runnable solutions that the agent extends issue by issue.
 
+**Rules this repo is built to:** [REQUIREMENTS.md](REQUIREMENTS.md) (each rule with the code and test that
+enforce it). **How Ergo is doing:** [the scoreboard](#built-by-the-ergo-agent-the-scoreboard).
+
 > **Disclaimer.** The first use case, [`pytorch-with-ray-on-eks-trainium`](usecases/pytorch-with-ray-on-eks-trainium/),
 > was built with **Claude Opus 5.5** (in Claude Code), **not** by the Ergo agent. That includes its notebooks,
 > scripts, tests and docs. It is the starting point that the Ergo agent extends. Work done by the Ergo agent
-> arrives as merge requests from `agent/<issue>-<short use case>` branches (e.g. `agent/42-cloudfront`) and is listed under
-> [Built by the Ergo agent](#built-by-the-ergo-agent).
+> arrives as merge requests from `agent/<issue>-<short use case>` branches (e.g. `agent/42-cloudfront`) and is listed on
+> [the scoreboard](#built-by-the-ergo-agent-the-scoreboard).
 
 ## Use cases
 
@@ -59,11 +62,85 @@ MR / PR ◀── push agent/<n>-<short uc> (one per issue) ◀── commits �
   - merge conflicts are never resolved by the agent: the MR is flagged `Merge Conflict` for a human.
 - **Setup, guardrails and test status:** [`agentcore/README.md`](agentcore/README.md).
 
-## Built by the Ergo agent
+## How the work is done
 
-| Issue | Use case | Merge request | Verify | Notes |
-|---|---|---|---|---|
-| *none yet* | | | | first run pending: deploy with `agentcore/deploy.sh`, then move an issue to **In Progress** |
+An issue goes through seven steps. **Ergo gets tools only to plan, read, write and run tests** (steps 2–5).
+Starting the work, opening the MR and merging it are done by the harness, which the model can't call, so
+the model can never start work on its own or merge its own code.
+
+| Step | What happens | Done by | Code |
+|---|---|---|---|
+| **1. Start work** | The CI bridge claims the issue (`Agent Running`) and picks its use case: the `Usecase:` label or body line, else Ergo decides (read-only) and the label is added. It names the branch `agent/<issue>-<use case>`, uploads a snapshot of `main` plus the issue to S3, and invokes the coder runtime. The runtime unpacks the snapshot into a fresh git repo. A **new** use case is scaffolded first: Ergo writes only `usecase.yaml`, `AGENT.md`, `requirements.txt` and `README.md`, and the harness checks them, commits them and builds the test venv. | harness | [`ci/board_poll.py`](ci/board_poll.py) `run_issue`, [`classify.py`](agentcore/agent/classify.py), [`worker.py`](agentcore/agent/worker.py) `prepare_repo`, `scaffold`, `ensure_venv` |
+| **2. Plan** | A read-only Ergo session splits the issue into at most 6 sub-tasks, each with its own files. Sub-tasks that share no files run side by side (3 at a time), each in its own git worktree. | Ergo (read-only) | [`orchestrator.py`](agentcore/agent/orchestrator.py) `parse_plan`, `waves` |
+| **3. Read files** | Claude Code's built-in Read / Glob / Grep, inside the checkout. | Ergo | Claude Agent SDK |
+| **4. Write files** | Built-in Edit / Write / MultiEdit. **Every call is checked first:** a path outside the issue's scope (`usecase.yaml: scope`) is refused, and so are CI files, `agentcore/`, `.github/` and `docs/misc/`. Each sub-task ends as **one commit**, and all of them land on the issue's one branch in plan order. | Ergo, guarded | [`guard.py`](agentcore/agent/guard.py) `check_tool`, [`usecase.py`](agentcore/agent/usecase.py) `may_write`, [`orchestrator.py`](agentcore/agent/orchestrator.py) |
+| **5. Run tests** | Bash, limited to an allowlist (`python`, `pytest`, read-only commands). No `pip`, `aws`, `kubectl`, `git commit`/`push`, network, or output redirection. The commands run in a sandbox (bubblewrap) **without the runtime's AWS credentials**. | Ergo, guarded | [`guard.py`](agentcore/agent/guard.py) `check_bash`, [`claude_runner.py`](agentcore/agent/claude_runner.py) |
+| **6. Open the MR/PR** | The runtime returns the commits (`git format-patch`). The bridge applies them with `git am`, so each sub-task stays its own commit, pushes the branch and opens **one MR/PR per issue**. `/fix` comments, review fixes and retries add commits to that same branch and MR. | harness | [`ci/board_poll.py`](ci/board_poll.py) `apply_result`, `open_change` |
+| **7. Review and merge** | Claude Opus 5.5 reviews, read-only, in a separate runtime (see below). If it approves and every check passes, the bridge merges **that exact commit**. If it requests changes, Ergo fixes them and Opus reviews again. | harness | [`ci/board_poll.py`](ci/board_poll.py) `review_loop`, `merge` |
+
+## How the work is verified
+
+The checks are layered. Each layer trusts only what it ran itself, never what the model said it did.
+
+1. **While writing (every tool call).** The guard refuses out-of-scope writes and disallowed commands
+   *before* they run. The MR lists every refused call.
+2. **After each sub-task.** The harness diffs the sub-task's worktree and **reverts** any file outside its
+   scope, even if it slipped past the guard. The MR lists every reverted file.
+3. **After the session: the harness's own test run.** The harness runs the use case's `verify` commands from
+   `usecase.yaml` itself, in a venv built from that use case's `requirements.txt`, with no credentials.
+   Ergo's own claims don't count. The MR description shows the results table (pass/fail, time) and the
+   output of anything that failed. Afterwards the working tree is reset, so only the commits are returned.
+   - all pass → status `changes` → a normal MR;
+   - any fail → status `changes_unverified` → a **draft** MR, which is never auto-merged;
+   - nothing changed, or an error → no MR; the issue gets `Agent Failed` and the reason.
+4. **Independent review: Claude Opus 5.5.** A separate runtime whose IAM role can call only Opus 5.5 gets
+   the issue, the full diff and the coder's test results. It has **no write tools**. It checks, in order:
+   - correctness against every acceptance criterion;
+   - tests that are real (they'd fail without the change);
+   - scope and safety (no secrets, account IDs or real cloud calls in tests; least-privilege IAM);
+   - quality.
+
+   It **re-runs the verify commands itself** and ends with a structured verdict: `approve` or
+   `request_changes`, findings marked blocker / major / minor / nit, and a **quality score**: five 1–5
+   scores (correctness, tests, scope and safety, code quality, docs), which the harness turns into 0–100.
+   **Opus never changes the code:** it has no write tools, and nothing from its runtime is applied to the MR. Two code-enforced rules: an
+   "approve" that still lists a blocker or major finding is turned into `request_changes`, and so is one
+   where Opus's own test run failed. Requested changes go back to Ergo as a fix request, up to
+   `REVIEW_ROUNDS` (default 2) times; after that a human takes over.
+5. **Merge gate.** The bridge merges only if **all** of these hold:
+   - Opus approved;
+   - the coder's test run passed;
+   - Opus's own test run passed;
+   - the MR merges cleanly into its target (an in-memory `git merge-tree` check);
+   - `AUTO_MERGE` isn't `0`.
+
+   The merge is pinned to the reviewed commit, so any later push blocks it. On GitLab it waits for the
+   pipeline if there is one. **Merge conflicts are never resolved by the agent:** the MR is labelled
+   `Merge Conflict` and left to a human.
+6. **Offline tests of the agent itself.** `python -m pytest agentcore/agent/tests ci/tests` (110 tests). They
+   cover scope, the guard, the Ergo-only and Opus-only settings, planning and multi-commit runs, review
+   verdict rules, new-use-case scaffolding, and the bridge end to end against a real git remote:
+   branches, one MR per issue, `/fix`, review → fix → re-review → merge, and merge conflicts.
+
+Every MR/PR description shows:
+- the agent's summary;
+- the sub-task commits;
+- the test results table;
+- reverted files and refused tool calls;
+- the Opus review: decision, quality score, findings table, and Opus's own test run.
+
+So everything that decided the merge can be read on the MR itself.
+
+## Built by the Ergo agent: the scoreboard
+
+**[→ SCOREBOARD.md](https://gitlab.aws.dev/skoppar/sample-ergo-solution-builder/-/blob/scoreboard/SCOREBOARD.md)**
+(on GitHub: `https://github.com/<owner>/<repo>/blob/scoreboard/SCOREBOARD.md`)
+
+Every issue the agent worked on, with how Ergo did: first-try tests, Opus's first verdict, **Opus's quality
+score** (0–100, first → final), review rounds to approval, findings by severity, human `/fix` requests,
+sub-tasks, commits, turns and time. It lives on its own `scoreboard` branch (data in `runs/<issue>.json`, plus
+`scoreboard.csv`). It is updated **automatically** when an agent run ends and on every merge to the default
+branch (the `scoreboard` CI job), so this link never changes and nobody edits the page by hand.
 
 ## Layout
 

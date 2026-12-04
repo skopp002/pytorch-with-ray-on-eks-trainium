@@ -14,8 +14,14 @@ Drag an issue into **In Progress** on the board. Within about 10 minutes:
 5. **Claude Opus 5.5** (separate runtime, read-only) reviews it. Changes requested → back to Ergo (up to
    `REVIEW_ROUNDS`). Approved with every check green → **auto-merged** (on by default; `AUTO_MERGE=0` turns it off).
 
-**Ergo writes every line of code; Opus only validates.** IAM enforces it: the coder runtime's role can
-invoke only Ergo and the reviewer's role only Opus 5.5.
+**Ergo writes every line of code; Opus only reviews and scores.** IAM enforces it (the coder runtime's role
+can invoke only Ergo, the reviewer's role only Opus 5.5), and the reviewer session has no write tools.
+Rules: [../REQUIREMENTS.md](../REQUIREMENTS.md).
+
+**Scoreboard.** When an issue run ends, the bridge adds the run to `runs/<issue>.json` on the `scoreboard`
+branch and re-renders `SCOREBOARD.md` / `scoreboard.csv` there (`ci/scoreboard.py`). The `scoreboard` CI job
+(GitLab: push to the default branch; GitHub: `.github/workflows/scoreboard.yml`) marks MRs that people
+merged or closed and re-renders the page. On GitLab, run it by hand with "Run pipeline", `SCOREBOARD=1`.
 
 ```
  GitLab / GitHub (board)            CI runner (the bridge)                     AWS account (us-west-2)
@@ -124,7 +130,7 @@ MR (no force-push). Then Opus reviews again. Anyone else's `/fix` gets a reply a
 ## What has been tested
 | | Status |
 |---|---|
-| Offline unit tests (`python -m pytest agentcore/agent/tests ci/tests`): scope, guard, Ergo-only / Opus-only env, orchestrator plans and multi-commit runs, reviewer verdict rules, **new use case scaffold → build**, venv reuse by requirements hash, Ergo routing, bridge end to end against a real git remote (**branch `agent/<n>-<short use case>` per issue, sub-task commits listed, retry and `/fix` reuse the same MR, second issue of a new use case waits**, routing + label, draft, `/fix` by the issue author only, **merge conflicts handed to a human (no review, no merge, comment once)**, review → Ergo fix → re-review → merge of the reviewed sha, `AUTO_MERGE` on/off) | ✅ 100 passed |
+| Offline unit tests (`python -m pytest agentcore/agent/tests ci/tests`): scope, guard, Ergo-only / Opus-only env, orchestrator plans and multi-commit runs, reviewer verdict rules, **new use case scaffold → build**, venv reuse by requirements hash, Ergo routing, bridge end to end against a real git remote (**branch `agent/<n>-<short use case>` per issue, sub-task commits listed, retry and `/fix` reuse the same MR, second issue of a new use case waits**, routing + label, draft, `/fix` by the issue author only, **merge conflicts handed to a human (no review, no merge, comment once)**, review → Ergo fix → re-review → merge of the reviewed sha, `AUTO_MERGE` on/off) | ✅ 110 passed |
 | `deploy.sh`, coder runtime (account 146666888814, us-west-2) | ✅ image 934 MB, runtime READY, Ergo proxy up |
 | GitLab runner → AWS via the credential vendor | ✅ |
 | **Not run yet** | the reviewer runtime (next deploy creates it), a real issue → MR → review → merge run, the GitHub workflow |
