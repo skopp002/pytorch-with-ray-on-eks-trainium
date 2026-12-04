@@ -54,6 +54,9 @@ def proxy():
     return _proxy
 
 
+ROLE = os.environ.get("AGENT_ROLE", "coder")   # set per runtime by deploy.sh: "coder" (Ergo) | "reviewer" (Opus)
+
+
 def run_job(payload: Dict[str, Any]) -> Dict[str, Any]:
     import claude_runner
     import worker
@@ -64,9 +67,17 @@ def run_job(payload: Dict[str, Any]) -> Dict[str, Any]:
         fetch("input/job.json", local)
         job = json.load(open(local))
     job["job_id"] = payload["job_id"]
-    return worker.run(job, fetch=fetch, put=put,
-                      make_runner=lambda cwd, may_write, env: claude_runner.ClaudeRunner(
-                          cwd, proxy(), may_write=may_write, extra_env=env))
+    if ROLE == "reviewer":
+        import reviewer
+        return reviewer.run(job, fetch=fetch, put=put,
+                            make_runner=lambda cwd, may_write, env: claude_runner.ClaudeRunner(
+                                cwd, None, may_write=may_write, extra_env=env, bedrock_model=reviewer.MODEL))
+    ergo = lambda cwd, may_write, env: claude_runner.ClaudeRunner(  # noqa: E731
+        cwd, proxy(), may_write=may_write, extra_env=env)
+    if job.get("mode") == "classify":
+        import classify
+        return classify.run(job, fetch=fetch, put=put, make_runner=ergo)
+    return worker.run(job, fetch=fetch, put=put, make_runner=ergo)
 
 
 def stop_session(runtime_arn: Optional[str], session_id: Optional[str]) -> None:
@@ -130,8 +141,9 @@ def main() -> None:
         except ValueError as exc:
             return {"status": "error", "error": str(exc)}
 
-    # Warm the Ergo proxy in the background so the first job doesn't wait for LiteLLM to boot.
-    threading.Thread(target=lambda: _safe_warm(), daemon=True).start()
+    # Coder only: warm the Ergo proxy so the first job doesn't wait for LiteLLM to boot.
+    if ROLE == "coder":
+        threading.Thread(target=lambda: _safe_warm(), daemon=True).start()
     app.run()
 
 

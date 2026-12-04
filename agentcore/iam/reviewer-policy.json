@@ -1,0 +1,17 @@
+{"Version": "2012-10-17", "Statement": [
+  {"Sid": "OpusOnly", "Effect": "Allow",
+   "Action": ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"],
+   "Resource": ["arn:aws:bedrock:*:{{ACCOUNT}}:inference-profile/global.anthropic.claude-opus-5-5",
+                "arn:aws:bedrock:*::foundation-model/anthropic.claude-opus-5-5",
+                "arn:aws:bedrock:::foundation-model/anthropic.claude-opus-5-5"]},
+  {"Sid": "JobFiles", "Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject"],
+   "Resource": "arn:aws:s3:::{{BUCKET}}/agent-jobs/*"},
+  {"Sid": "StopOwnSession", "Effect": "Allow", "Action": "bedrock-agentcore:StopRuntimeSession",
+   "Resource": "arn:aws:bedrock-agentcore:{{REGION}}:{{ACCOUNT}}:runtime/{{REVIEWER_NAME}}-*"},
+  {"Sid": "PullImage", "Effect": "Allow",
+   "Action": ["ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer", "ecr:BatchCheckLayerAvailability"],
+   "Resource": "arn:aws:ecr:{{REGION}}:{{ACCOUNT}}:repository/{{ECR_REPO}}"},
+  {"Sid": "EcrAuth", "Effect": "Allow", "Action": "ecr:GetAuthorizationToken", "Resource": "*"},
+  {"Sid": "Logs", "Effect": "Allow",
+   "Action": ["logs:CreateLogGroup", "logs:CreateLogStream", "logs:PutLogEvents", "logs:DescribeLogStreams"],
+   "Resource": "arn:aws:logs:{{REGION}}:{{ACCOUNT}}:log-group:/aws/bedrock-agentcore/runtimes/*"}]}

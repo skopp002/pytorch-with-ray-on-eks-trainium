@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 """Board -> AgentCore bridge. Runs in CI (GitLab scheduled pipeline or GitHub Actions schedule).
 
-    issue in "In Progress"  ->  claim it  ->  repo snapshot + issue to S3  ->  InvokeAgentRuntime
-    ->  wait for output/result.json  ->  apply patch on agent/issue-<n>  ->  push  ->  MR / PR
+    issue in "In Progress"  ->  which use case? (label `usecase:<name>`, else Ergo decides and the label is
+    added)  ->  snapshot of the base branch  ->  S3  ->  InvokeAgentRuntime (a new use case is scaffolded
+    first: usecase.yaml, AGENT.md, ...)  ->  wait for output/result.json  ->  the run's commits (one per
+    sub-task agent) on agent/<issue>-<short use case>  ->  push  ->  ONE MR / PR per issue. /fix comments,
+    review fixes and retries of that issue add commits to the same branch and the same MR / PR.
     ->  comment on the issue  ->  move it to "Agent Review" (or "Agent Failed")
+    ->  Claude Opus 5.5 reviews (separate runtime, read-only)  ->  changes requested: Ergo fixes, re-review
+    ->  approved + every check green + AUTO_MERGE=1: merge that exact commit (the issue closes itself)
 
 The AgentCore runtime never talks to GitLab/GitHub and never sees their tokens. This script is
 the only thing that does, so the platform differences live in two small providers below.
@@ -22,6 +27,10 @@ Environment (both platforms):
   AGENT_MAX_JOBS       issues started per run, default 1
   AGENT_WAIT_MINUTES   how long to wait for the runtime, default 80
   ISSUE_NUMBER         run exactly this issue (manual trigger), skipping the board scan
+  REVIEWER_RUNTIME_ARN the Claude Opus 5.5 reviewer runtime; when set, every agent MR/PR is reviewed
+  REVIEW_ROUNDS        review -> Ergo fix rounds before handing to a human, default 2
+  AUTO_MERGE           on/off switch, default ON: merge when Opus approves the exact head commit and all
+                       verify runs pass. "0"/"false"/"off" = Opus only comments, a human merges
 GitLab:  GITLAB_AGENT_TOKEN (project access token: Developer, api + write_repository), CI_* vars
 GitHub:  GITHUB_TOKEN (contents/issues/pull-requests: write), GITHUB_REPOSITORY, GITHUB_SERVER_URL;
          optional GH_PROJECT_TOKEN + PROJECT_OWNER + PROJECT_NUMBER [+ PROJECT_OWNER_TYPE] to read
@@ -52,7 +61,9 @@ TRIGGER = env("TRIGGER_LABEL", "In Progress")
 REVIEW = env("REVIEW_LABEL", "Agent Review")
 RUNNING = env("RUNNING_LABEL", "Agent Running")
 FAILED = env("FAILED_LABEL", "Agent Failed")
-LABEL_COLORS = {REVIEW: "#1f75cb", RUNNING: "#e9be74", FAILED: "#dd2b0e"}
+WAITING = env("WAITING_LABEL", "Agent Waiting")
+CONFLICT = env("CONFLICT_LABEL", "Merge Conflict")
+LABEL_COLORS = {REVIEW: "#1f75cb", RUNNING: "#e9be74", FAILED: "#dd2b0e", WAITING: "#9e9e9e", CONFLICT: "#8b0000"}
 
 
 def log(msg: str) -> None:
@@ -103,11 +114,20 @@ class GitLab:
         qs = ("?" + urllib.parse.urlencode(q)) if q else ""
         return f"{self.api}/projects/{self.pid}{path}{qs}"
 
-    def ensure_labels(self) -> None:
-        existing = {l["name"] for l in http("GET", self._u("/labels", per_page=100), self.h)}
-        for name, color in LABEL_COLORS.items():
+    def ensure_labels(self, labels: Optional[Dict[str, str]] = None) -> None:
+        existing = {l["name"] for l in http("GET", self._u("/labels", search=next(iter(labels)), per_page=100)
+                                             if labels else self._u("/labels", per_page=100), self.h)}
+        for name, color in (labels or LABEL_COLORS).items():
             if name not in existing:
-                http("POST", self._u("/labels"), self.h, {"name": name, "color": color})
+                try:
+                    http("POST", self._u("/labels"), self.h, {"name": name, "color": color})
+                except RuntimeError as exc:
+                    if "HTTP 403" in str(exc) or "HTTP 401" in str(exc):
+                        raise SystemExit(
+                            "GITLAB_AGENT_TOKEN can read this project but not change it. Recreate the project "
+                            "access token with role **Developer** (the default is Guest) and scopes api + "
+                            "write_repository, then update the masked CI/CD variable.") from None
+                    raise
                 log(f"created label {name!r}")
 
     def candidates(self) -> List[Dict]:
@@ -121,7 +141,42 @@ class GitLab:
     @staticmethod
     def _norm(i: Dict) -> Dict:
         return {"number": i["iid"], "title": i["title"], "body": i.get("description") or "",
-                "labels": list(i.get("labels") or []), "url": i.get("web_url", "")}
+                "labels": list(i.get("labels") or []), "url": i.get("web_url", ""),
+                "author": (i.get("author") or {}).get("username", "")}
+
+    def agent_changes(self) -> List[Dict]:
+        mrs = http("GET", self._u("/merge_requests", state="opened", per_page=100), self.h)
+        return [c for c in (_change(m["iid"], m["source_branch"], m["target_branch"], m["web_url"], m["title"],
+                                    m.get("description") or "") for m in mrs) if c]
+
+    def change_comments(self, number: int) -> List[Dict]:
+        notes = http("GET", self._u(f"/merge_requests/{number}/notes", sort="asc", order_by="created_at",
+                                    per_page=100), self.h)
+        return [{"id": n["id"], "author": (n.get("author") or {}).get("username", ""), "body": n.get("body") or "",
+                 "created": n.get("created_at", ""), "path": (n.get("position") or {}).get("new_path")}
+                for n in notes if not n.get("system")]
+
+    def comment_change(self, number: int, body: str) -> None:
+        http("POST", self._u(f"/merge_requests/{number}/notes"), self.h, {"body": body})
+
+    def find_change(self, head: str) -> Optional[Dict]:
+        return next((c for c in self.agent_changes() if c["head"] == head), None)
+
+    def mark_ready(self, number: int) -> None:
+        mr = http("GET", self._u(f"/merge_requests/{number}"), self.h)
+        title = re.sub(r"^(Draft:|\[Draft\]|\(Draft\))\s*", "", mr["title"], flags=re.I)
+        if title != mr["title"]:
+            http("PUT", self._u(f"/merge_requests/{number}"), self.h, {"title": title})
+
+    def merge(self, number: int, sha: str) -> None:
+        """Merge exactly ``sha``: when its pipeline succeeds if it has one, else now."""
+        body = {"sha": sha, "should_remove_source_branch": True}
+        try:
+            http("PUT", self._u(f"/merge_requests/{number}/merge"), self.h, {**body, "merge_when_pipeline_succeeds": True})
+        except RuntimeError as exc:
+            if "HTTP 405" not in str(exc) and "HTTP 422" not in str(exc):
+                raise
+            http("PUT", self._u(f"/merge_requests/{number}/merge"), self.h, body)
 
     def relabel(self, number: int, add: List[str], remove: List[str]) -> None:
         http("PUT", self._u(f"/issues/{number}"), self.h,
@@ -166,10 +221,13 @@ class GitHub:
         qs = ("?" + urllib.parse.urlencode(q)) if q else ""
         return f"{self.api}/repos/{self.repo}{path}{qs}"
 
-    def ensure_labels(self) -> None:
-        existing = {l["name"] for l in http("GET", self._u("/labels", per_page=100), self.h)}
-        for name, color in LABEL_COLORS.items():
-            if name not in existing:
+    def ensure_labels(self, labels: Optional[Dict[str, str]] = None) -> None:
+        for name, color in (labels or LABEL_COLORS).items():
+            try:
+                http("GET", self._u(f"/labels/{urllib.parse.quote(name, safe='')}"), self.h)
+            except RuntimeError as exc:
+                if "HTTP 404" not in str(exc):
+                    raise
                 http("POST", self._u("/labels"), self.h, {"name": name, "color": color.lstrip("#")})
                 log(f"created label {name!r}")
 
@@ -221,7 +279,38 @@ class GitHub:
     @staticmethod
     def _norm(i: Dict) -> Dict:
         return {"number": i["number"], "title": i["title"], "body": i.get("body") or "",
-                "labels": [l["name"] for l in i.get("labels") or []], "url": i.get("html_url", "")}
+                "labels": [l["name"] for l in i.get("labels") or []], "url": i.get("html_url", ""),
+                "author": (i.get("user") or {}).get("login", "")}
+
+    def agent_changes(self) -> List[Dict]:
+        prs = http("GET", self._u("/pulls", state="open", per_page=100), self.h)
+        return [c for c in (_change(p["number"], p["head"]["ref"], p["base"]["ref"], p["html_url"], p["title"],
+                                    p.get("body") or "") for p in prs
+                            if (p["head"].get("repo") or {}).get("full_name") == self.repo) if c]   # never forks
+
+    def change_comments(self, number: int) -> List[Dict]:
+        talk = http("GET", self._u(f"/issues/{number}/comments", per_page=100), self.h)
+        review = http("GET", self._u(f"/pulls/{number}/comments", per_page=100), self.h)
+        out = [{"id": c["id"], "author": (c.get("user") or {}).get("login", ""), "body": c.get("body") or "",
+                "created": c.get("created_at", ""), "path": c.get("path")} for c in talk + review]
+        return sorted(out, key=lambda c: c["created"])
+
+    def comment_change(self, number: int, body: str) -> None:
+        http("POST", self._u(f"/issues/{number}/comments"), self.h, {"body": body})
+
+    def find_change(self, head: str) -> Optional[Dict]:
+        return next((c for c in self.agent_changes() if c["head"] == head), None)
+
+    def mark_ready(self, number: int) -> None:
+        pr = http("GET", self._u(f"/pulls/{number}"), self.h)
+        if pr.get("draft"):
+            http("POST", f"{self.api}/graphql", self.h,
+                 {"query": "mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){clientMutationId}}",
+                  "variables": {"id": pr["node_id"]}})
+
+    def merge(self, number: int, sha: str) -> None:
+        """Merge exactly ``sha`` (a merge commit keeps every sub-task commit). Branch protection still applies."""
+        http("PUT", self._u(f"/pulls/{number}/merge"), self.h, {"sha": sha, "merge_method": "merge"})
 
     def relabel(self, number: int, add: List[str], remove: List[str]) -> None:
         if add:
@@ -261,6 +350,93 @@ def provider():
     raise SystemExit("not running in GitLab CI or GitHub Actions")
 
 
+# --------------------------------------------------------------------------- use case -> branch -> MR
+
+USECASE_COLOR = "#6699cc"
+
+
+def slug(name: str) -> str:
+    """Same rule as agentcore/agent/usecase.slug: 'CloudFront Sample App' -> 'cloudfront-sample-app'."""
+    s = re.sub(r"[^a-z0-9]+", "-", (name or "").strip().lower()).strip("-")[:50].strip("-")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,48}[a-z0-9]", s) or re.fullmatch(r"issue-\d+", s):
+        raise ValueError(f"use-case name {name!r} doesn't make a usable folder/branch name")
+    return s
+
+
+def usecase_of(issue: Dict) -> Optional[str]:
+    """The use case an issue names: label `Usecase: <name>` (any case/spacing), else a `usecase:` body line."""
+    for label in issue["labels"]:
+        k, sep, v = label.partition(":")
+        if sep and re.sub(r"[^a-z]", "", k.lower()) == "usecase" and v.strip(":").strip():
+            return slug(v.strip(":").strip())
+    m = re.search(r"(?im)^\s*\**use[ -]?case\**\s*:\s*\**\s*`?([^`*\n]+?)`?\**\s*$", issue["body"])
+    return slug(m.group(1)) if m else None
+
+
+def usecase_label(name: str) -> str:
+    return f"usecase:{name}"
+
+
+USECASE_MARK = "board-agent:usecase:"   # hidden in the MR/PR description: the full use-case name
+
+
+BRANCH_HINT = 12   # max characters of the use-case part of a branch name
+
+
+def branch_name(n: int, uc: str) -> str:
+    """agent/<issue>-<use case, cut at a word boundary within BRANCH_HINT chars>: one branch per issue.
+
+    cloudfront-sample-app -> agent/42-cloudfront, pytorch-with-ray-on-eks-trainium -> agent/42-pytorch-with.
+    The issue number makes it unique; the words are only a hint for people (the full name is in the MR).
+    """
+    words = uc.split("-")
+    short = words[0][:BRANCH_HINT]
+    for word in words[1:]:
+        if len(short) + 1 + len(word) > BRANCH_HINT:
+            break
+        short += "-" + word
+    return f"agent/{n}-{short.rstrip('-')}"
+
+
+def _change(number: int, head: str, base: str, url: str, title: str, description: str) -> Optional[Dict]:
+    """An open MR/PR the board agent owns: agent/<n>-<short use case> (or the older agent/issue-<n>)."""
+    m = re.fullmatch(r"agent/(?:issue-)?(\d+)(?:-[a-z0-9-]+)?", head)
+    if not m:
+        return None
+    uc = re.search(re.escape(USECASE_MARK) + r"([a-z0-9-]+)", description)
+    n = int(m.group(1))
+    return {"number": number, "head": head, "base": base, "url": url, "title": title, "description": description,
+            "issues": [n], "issue": n, "usecase": uc.group(1) if uc else None}
+
+
+def on_branch(ref: str, path: str) -> bool:
+    return subprocess.run(["git", "cat-file", "-e", f"{ref}:{path}"], capture_output=True).returncode == 0
+
+
+def blocked_by(scm, uc: str, n: int, base: str) -> Optional[Dict]:
+    """The open MR of ANOTHER issue that is creating use case ``uc``, when ``uc`` isn't on the base yet.
+
+    Two issues scaffolding the same new folder in parallel would conflict, so the later one waits for the
+    first MR to merge (then the folder is on the base) or to close.
+    """
+    if on_branch(f"origin/{base}", f"usecases/{uc}/usecase.yaml"):
+        return None
+    return next((c for c in scm.agent_changes() if c["usecase"] == uc and c["issue"] != n), None)
+
+
+def classify_issue(scm, aws, issue: Dict, base: str) -> Dict:
+    """Ask Ergo (coder runtime, read-only) which use case the issue belongs to, or a new name."""
+    in_flight = [{"name": c["usecase"], "title": c["title"]} for c in scm.agent_changes() if c["usecase"]]
+    job = {"mode": "classify", "issue_iid": issue["number"], "title": issue["title"], "body": issue["body"],
+           "branch_usecases": in_flight}
+    result = dispatch(aws, new_job_id(issue["number"], "route"), f"origin/{base}", job)
+    if result.get("status") != "classified":
+        raise RuntimeError(f"couldn't decide the use case: {result.get('error')}. "
+                           f"Add a label `usecase:<name>` and move the issue back to {TRIGGER}.")
+    result["usecase"] = slug(result["usecase"])
+    return result
+
+
 # --------------------------------------------------------------------------- the job
 
 def base_branch(scm, issue: Dict) -> str:
@@ -278,69 +454,373 @@ def mr_body(issue: Dict, result: Dict, run_url: str) -> str:
                     for v in failing)
     reverted = "".join(f"\n- `{p}`" for p in result.get("reverted", []))
     denied = "".join(f"\n- {d}" for d in result.get("denied", [])[:15])
-    return (f"Resolves #{issue['number']} (opened by the board agent: Claude Code on Amazon Ergo 1.0, AgentCore Runtime).\n\n"
+    new = " New use case: scaffolded `usecase.yaml`, `AGENT.md`, `requirements.txt`, `README.md`." \
+        if result.get("new_usecase") else ""
+    commits = "".join(f"\n1. {c}" for c in result.get("commits") or [])
+    return (f"Resolves #{issue['number']} (board agent: Claude Code on Amazon Ergo 1.0, AgentCore Runtime).{new}\n\n"
+            + (f"### Commits (one per sub-task agent)\n{commits}\n\n" if commits else "") +
             f"### Agent summary\n{result.get('summary') or '(none)'}\n\n"
             f"### Verify (re-run by the harness after the session)\n| command | result | time |\n|---|---|---|\n{rows or '| (none) | | |'}\n{tails}"
             + (f"\n### Reverted (outside this issue's scope)\n{reverted}\n" if reverted else "")
             + (f"\n### Refused tool calls\n{denied}\n" if denied else "")
             + f"\nUse case `{result.get('usecase')}`"
             + (f", `{result.get('param')}`" if result.get("param") else "")
-            + f". Run: {run_url}\n\n🤖 Generated by the board agent. Review before merging.\n")
+            + f". Run: {run_url}\n\n🤖 Generated by the board agent. Review before merging.\n"
+            + (f"<!-- {USECASE_MARK}{result['usecase']} -->\n" if result.get("usecase") else ""))
+
+
+def new_job_id(n: int, kind: str = "") -> str:
+    return f"{n}{kind}-{env('CI_PIPELINE_ID') or env('GITHUB_RUN_ID') or 'local'}-{uuid.uuid4().hex[:8]}"
+
+
+def dispatch(aws, job_id: str, ref: str, job: Dict, arn: str = "") -> Dict:
+    """Snapshot ``ref`` + ``job`` to S3, invoke a runtime (default: the coder), wait for result.json."""
+    arn = arn or env("AGENT_RUNTIME_ARN")
+    prefix = f"agent-jobs/{job_id}"
+    with tempfile.TemporaryDirectory() as tmp:
+        tarball = os.path.join(tmp, "repo.tar.gz")
+        git("archive", "--format=tar.gz", "-o", tarball, ref)
+        jpath = os.path.join(tmp, "job.json")
+        json.dump(job, open(jpath, "w"))
+        aws.upload(tarball, f"{prefix}/input/repo.tar.gz")
+        aws.upload(jpath, f"{prefix}/input/job.json")
+    reply = aws.invoke({"job_id": job_id, "bucket": env("AGENT_JOBS_BUCKET"), "prefix": prefix,
+                        "runtime_arn": arn}, session=f"board-{job_id}-{uuid.uuid4().hex}", arn=arn)
+    log(f"{job_id}: runtime replied {reply}")
+    if reply.get("status") not in ("accepted", "already_running"):
+        raise RuntimeError(f"runtime refused the job: {reply}")
+    result = aws.wait_result(f"{prefix}/output/result.json", int(env("AGENT_WAIT_MINUTES", "80")))
+    log(f"{job_id}: result {result.get('status')}, files={result.get('files')}")
+    return result
+
+
+def apply_result(aws, job_id: str, start_ref: str, branch: str, message: str, scm, *, force: bool) -> str:
+    """Put the job's commits on top of ``start_ref`` and push them to ``branch``. Returns the new head sha.
+
+    New runtimes return the whole commit series (one commit per sub-task, ``result.mbox``), applied with
+    ``git am`` so each sub-task stays its own commit. Older ones return one patch, committed as one commit.
+    """
+    ident = ["-c", "user.name=Board Agent (Ergo)", "-c", "user.email=board-agent@noreply.invalid"]
+    with tempfile.TemporaryDirectory() as tmp:
+        mbox, patch = os.path.join(tmp, "result.mbox"), os.path.join(tmp, "result.patch")
+        git("checkout", "-q", "-B", branch, start_ref)
+        try:
+            aws.download(f"agent-jobs/{job_id}/output/result.mbox", mbox)
+        except Exception:  # noqa: BLE001 - older runtime image: no mbox
+            open(mbox, "w").close()
+        if os.path.getsize(mbox):
+            git(*ident, "am", "--quiet", "--keep-cr", mbox)
+        else:
+            aws.download(f"agent-jobs/{job_id}/output/result.patch", patch)
+            git("apply", "--index", "--binary", patch)
+            git(*ident, "commit", "-q", "-m",
+                f"{message}\n\nGenerated by the board agent (Claude Code on Amazon Ergo 1.0), job {job_id}.")
+    args = ["push", "--quiet"] + (["--force"] if force else []) + [scm.push_url(), f"HEAD:refs/heads/{branch}"]
+    git(*args, secret=scm.token)
+    return git("rev-parse", "HEAD").strip()
+
+
+def no_change_reason(result: Dict) -> str:
+    status = result.get("status")
+    reason = result.get("error") or ("the agent made no change" if status == "no_changes" else status)
+    return f"{reason}\n\nAgent summary:\n{result.get('summary') or '(none)'}"
+
+
+DEFERRED = "deferred"
+
+
+def defer(scm, issue: Dict, uc: str, other: Dict) -> str:
+    """Leave the issue in the trigger column, marked waiting; say why once."""
+    n = issue["number"]
+    if WAITING not in issue["labels"]:
+        scm.relabel(n, [WAITING], [RUNNING])
+        scm.comment(n, f"🤖 Waiting: use case `{uc}` is new and is being created by #{other['issue']} "
+                       f"({other['url']}). This issue starts once that is merged (or closed).")
+    else:
+        scm.relabel(n, [], [RUNNING])
+    return DEFERRED
 
 
 def run_issue(scm, issue: Dict, aws) -> str:
+    """One issue -> its own branch agent/<n>-<short use case> -> one MR/PR (reused when the issue runs again)."""
     n = issue["number"]
     base = base_branch(scm, issue)
-    job_id = f"{n}-{env('CI_PIPELINE_ID') or env('GITHUB_RUN_ID') or 'local'}-{uuid.uuid4().hex[:8]}"
-    prefix = f"agent-jobs/{job_id}"
-    bucket = env("AGENT_JOBS_BUCKET")
-    scm.relabel(n, [RUNNING], [FAILED])
+    git("fetch", "--quiet", "origin", f"+refs/heads/{base}:refs/remotes/origin/{base}")
+    uc = usecase_of(issue)
+    if uc and (other := blocked_by(scm, uc, n, base)):
+        return defer(scm, issue, uc, other)
+    job_id = new_job_id(n)
+    labels = issue["labels"]
+    scm.relabel(n, [RUNNING], [FAILED, WAITING])
     scm.comment(n, f"🤖 Picked up by the board agent (job `{job_id}`, base `{base}`). Run: {scm.run_url()}")
-    head = f"agent/issue-{n}"
     try:
-        git("fetch", "--quiet", "origin", f"+refs/heads/{base}:refs/remotes/origin/{base}")
-        with tempfile.TemporaryDirectory() as tmp:
-            tarball = os.path.join(tmp, "repo.tar.gz")
-            git("archive", "--format=tar.gz", "-o", tarball, f"origin/{base}")
-            job = {"issue_iid": n, "title": issue["title"], "body": issue["body"], "labels": issue["labels"],
-                   "web_url": issue["url"], "base_branch": base, "platform": scm.platform}
-            jpath = os.path.join(tmp, "job.json")
-            json.dump(job, open(jpath, "w"))
-            aws.upload(tarball, f"{prefix}/input/repo.tar.gz")
-            aws.upload(jpath, f"{prefix}/input/job.json")
-        reply = aws.invoke({"job_id": job_id, "bucket": bucket, "prefix": prefix,
-                            "runtime_arn": env("AGENT_RUNTIME_ARN")}, session=f"board-{job_id}-{uuid.uuid4().hex}")
-        log(f"#{n}: runtime replied {reply}")
-        if reply.get("status") not in ("accepted", "already_running"):
-            raise RuntimeError(f"runtime refused the job: {reply}")
-        result = aws.wait_result(f"{prefix}/output/result.json", int(env("AGENT_WAIT_MINUTES", "80")))
+        if uc is None:
+            routed = classify_issue(scm, aws, issue, base)
+            uc = routed["usecase"]
+            kind = "a **new** use case" if routed.get("new") else "the existing use case"
+            scm.comment(n, f"🤖 Amazon Ergo routed this issue to {kind} `{uc}`: {routed.get('reason', '')}\n"
+                           f"Wrong? Change the `{usecase_label(uc)}` label and move the issue back to {TRIGGER}.")
+        label = usecase_label(uc)
+        if label not in issue["labels"]:
+            scm.ensure_labels({label: USECASE_COLOR})
+            scm.relabel(n, [label], [])
+        labels = [label] + [l for l in issue["labels"]
+                            if re.sub(r"[^a-z]", "", l.partition(":")[0].lower()) != "usecase"]
+        if other := blocked_by(scm, uc, n, base):
+            return defer(scm, {**issue, "labels": labels}, uc, other)
+        head = branch_name(n, uc)
+        job = {"mode": "issue", "issue_iid": n, "title": issue["title"], "body": issue["body"],
+               "labels": labels, "web_url": issue["url"], "base_branch": base, "platform": scm.platform}
+        result = dispatch(aws, job_id, f"origin/{base}", job)
         status = result.get("status")
-        log(f"#{n}: result {status}, files={result.get('files')}")
         if status not in ("changes", "changes_unverified"):
-            reason = result.get("error") or ("the agent made no change" if status == "no_changes" else status)
-            raise RuntimeError(f"{reason}\n\nAgent summary:\n{result.get('summary') or '(none)'}")
-
-        with tempfile.TemporaryDirectory() as tmp:
-            patch = os.path.join(tmp, "result.patch")
-            aws.download(f"{prefix}/output/result.patch", patch)
-            git("checkout", "-q", "-B", head, f"origin/{base}")
-            git("apply", "--index", "--binary", patch)
-        title = f"Resolve #{n}: {issue['title']}"[:250]
-        git("-c", "user.name=Board Agent (Ergo)", "-c", "user.email=board-agent@noreply.invalid",
-            "commit", "-q", "-m", f"{title}\n\nGenerated by the board agent (Claude Code on Amazon Ergo 1.0), job {job_id}.")
-        url = scm.push_url()
-        git("push", "--force", "--quiet", url, f"HEAD:refs/heads/{head}", secret=scm.token)
-        link = scm.open_change(head, base, title, mr_body(issue, result, scm.run_url()),
-                               draft=status != "changes")
+            raise RuntimeError(no_change_reason(result))
+        # A retry of this issue replaces its branch; the MR/PR for the branch is reused.
+        apply_result(aws, job_id, f"origin/{base}", head, f"Resolve #{n}: {issue['title']}"[:250], scm, force=True)
+        link = scm.open_change(head, base, f"Resolve #{n}: {issue['title']}"[:250],
+                               mr_body(issue, result, scm.run_url()), draft=status != "changes")
         note = "" if status == "changes" else " Some verify commands failed, so it's a draft. See its description."
-        scm.comment(n, f"🤖 Opened {scm.change_word} {link}.{note}")
+        scm.comment(n, f"🤖 {scm.change_word.capitalize()} {link} (branch `{head}`).{note} "
+                       f"To ask for changes, comment `{FIX_COMMANDS[0]} <what to change>` on it.")
         scm.relabel(n, [REVIEW], [RUNNING, TRIGGER])
-        return link
     except Exception as exc:
         scm.comment(n, f"🤖 The board agent stopped on job `{job_id}`:\n\n```\n{str(exc)[:3000]}\n```\n"
                        f"Move the issue back to **{TRIGGER}** to retry. Run: {scm.run_url()}")
         scm.relabel(n, [FAILED], [RUNNING, TRIGGER])
         raise
+    review_loop(scm, aws, {**issue, "labels": labels}, head, base, result)
+    return link
+
+
+# --------------------------------------------------------------------------- /fix on the agent's MR / PR
+
+FIX_COMMANDS = ("/fix", "/agent fix")
+FIX_MARK = "board-agent:fix:"          # hidden marker in the agent's reply = this comment is handled
+
+
+def fix_request(body: str) -> Optional[str]:
+    """The instruction after ``/fix`` (or ``/agent fix``) at the start of a comment, else None."""
+    text = (body or "").strip()
+    for cmd in sorted(FIX_COMMANDS, key=len, reverse=True):
+        if text.lower().startswith(cmd) and (len(text) == len(cmd) or text[len(cmd)] in " \n\t:"):
+            return text[len(cmd):].lstrip(" :\t\n")
+    return None
+
+
+def pending_fixes(scm) -> List[Dict]:
+    """Unhandled /fix comments by the linked issue's author on open agent/issue-<n> MRs/PRs, oldest first."""
+    extra = {u.strip().lower() for u in env("AGENT_FIX_USERS").split(",") if u.strip()}
+    out = []
+    for change in scm.agent_changes():
+        comments = scm.change_comments(change["number"])
+        handled = {m.group(1) for c in comments for m in re.finditer(FIX_MARK + r"(\w+)", c["body"])}
+        authors = set()
+        for i in change["issues"]:
+            try:
+                authors.add(scm.get(i)["author"].lower())
+            except Exception as exc:  # noqa: BLE001 - issue deleted or moved
+                log(f"{scm.change_word} {change['number']}: can't read issue #{i} ({exc})")
+        if not authors:
+            continue
+        author = ", @".join(sorted(authors))
+        allowed = authors | extra
+        for c in comments:
+            ask = fix_request(c["body"])
+            if ask is None or str(c["id"]) in handled:
+                continue
+            if c["author"].lower() not in allowed:
+                scm.comment_change(change["number"], f"🤖 `/fix` from @{c['author']} ignored: only the authors of its issues "
+                                   f"(@{author}) can ask the board agent for changes. <!-- {FIX_MARK}{c['id']} -->")
+                handled.add(str(c["id"]))
+                continue
+            out.append({**change, "comment": c, "ask": ask})
+    return sorted(out, key=lambda f: f["comment"]["created"])
+
+
+def fix_body(result: Dict, ask: str, run_url: str) -> str:
+    """The MR/PR description's report (summary, verify table, ...) without its 'Resolves #n' line."""
+    report = mr_body({"number": 0}, result, run_url)
+    report = report[report.index("### Agent summary"):]
+    return f"Follow-up for: _{ask[:300]}_\n\n{report}"
+
+
+def fix_once(scm, aws, issue: Dict, change: Dict, ask: str, author: str, skip_id: Any = None) -> Dict:
+    """One coder (Ergo) run on the MR's own branch for ``ask``. Pushes its commits; returns its result."""
+    n, number, head = issue["number"], change["number"], change["head"]
+    job_id = new_job_id(n, "fix")
+    git("fetch", "--quiet", "origin", f"+refs/heads/{head}:refs/remotes/origin/{head}")
+    thread = [x for x in scm.change_comments(number)
+              if x["id"] != skip_id and FIX_MARK not in x["body"] and not x["body"].startswith("🤖")][-20:]
+    job = {"mode": "fix", "issue_iid": n, "title": issue["title"], "body": issue["body"],
+           "labels": issue["labels"], "web_url": change["url"], "base_branch": change["base"],
+           "platform": scm.platform, "fix_request": ask, "fix_author": author,
+           "change_description": change.get("description", "")[-6000:],
+           "review_comments": [{"author": x["author"], "body": x["body"][:2000], "path": x.get("path")}
+                               for x in thread]}
+    result = dispatch(aws, job_id, f"origin/{head}", job)
+    if result.get("status") not in ("changes", "changes_unverified"):
+        raise RuntimeError(no_change_reason(result))
+    apply_result(aws, job_id, f"origin/{head}", head, f"Address /fix on #{n}: {ask[:150]}", scm, force=False)
+    scm.comment_change(number, f"🤖 Pushed new commit(s) for this request (job `{job_id}`).\n\n"
+                               + fix_body(result, ask, scm.run_url()))
+    return result
+
+
+def run_fix(scm, fix: Dict, aws) -> str:
+    n, number, c = fix["issue"], fix["number"], fix["comment"]
+    scm.comment_change(number, f"🤖 Working on this `/fix`. Run: {scm.run_url()} <!-- {FIX_MARK}{c['id']} -->")
+    issue = scm.get(n)
+    try:
+        result = fix_once(scm, aws, issue, fix, fix["ask"], c["author"], skip_id=c["id"])
+    except Exception as exc:
+        scm.comment_change(number, f"🤖 The board agent stopped on this `/fix`:\n\n```\n{str(exc)[:3000]}\n```\n"
+                                   f"Comment `/fix ...` again to retry. Run: {scm.run_url()}")
+        raise
+    review_loop(scm, aws, issue, fix["head"], fix["base"], result)
+    return fix["url"]
+
+
+# --------------------------------------------------------------------------- review (Opus) + auto-merge
+
+REVIEW_MARK = "board-agent:review:"
+
+
+def auto_merge_enabled() -> bool:
+    """AUTO_MERGE (default ON): merge what Opus approved. 0/false/no/off = Opus only comments, a human merges."""
+    return env("AUTO_MERGE", "1").lower() not in ("0", "false", "no", "off")
+
+
+def review_comment(verdict: Dict, round_no: int, sha: str) -> str:
+    icon = "✅ Approved" if verdict.get("decision") == "approve" else "🔁 Changes requested"
+    rows = "\n".join(f"| {f['severity']} | `{f.get('file') or ''}{':' + str(f['line']) if f.get('line') else ''}` | "
+                     f"{f.get('issue', '')} | {f.get('fix', '')} |" for f in verdict.get("findings") or [])
+    verify = ", ".join(f"{'✅' if v['rc'] == 0 else '❌'} `{v['cmd']}`" for v in verdict.get("verify") or [])
+    return (f"### 🧐 Review by Claude Opus 5.5: {icon} (round {round_no}, `{sha[:10]}`)\n\n"
+            f"{verdict.get('summary') or ''}\n\n"
+            + (f"| severity | where | issue | fix |\n|---|---|---|---|\n{rows}\n\n" if rows else "")
+            + (f"Reviewer's own test run: {verify}\n\n" if verify else "")
+            + f"_Code by Amazon Ergo 1.0; review by `{verdict.get('model', 'claude-opus-5-5')}` (read-only)._ "
+            f"<!-- {REVIEW_MARK}{round_no}:{sha} -->")
+
+
+def review_once(scm, aws, issue: Dict, change: Dict, coder_result: Dict, round_no: int) -> Dict:
+    head, base = change["head"], change["base"]
+    git("fetch", "--quiet", "origin", f"+refs/heads/{head}:refs/remotes/origin/{head}",
+        f"+refs/heads/{base}:refs/remotes/origin/{base}")
+    sha = git("rev-parse", f"origin/{head}").strip()
+    job = {"mode": "review", "issue_iid": issue["number"], "title": issue["title"], "body": issue["body"],
+           "labels": issue["labels"], "web_url": change["url"], "base_branch": base,
+           "diff": git("diff", "--binary", f"origin/{base}...origin/{head}")[:400000],
+           "coder_verify": coder_result.get("verify") or []}
+    verdict = dispatch(aws, new_job_id(issue["number"], "review"), f"origin/{head}", job,
+                       arn=env("REVIEWER_RUNTIME_ARN"))
+    verdict["sha"] = sha
+    if verdict.get("status") != "reviewed":
+        verdict = {**verdict, "decision": "error", "summary": f"review failed: {verdict.get('error')}"}
+    scm.comment_change(change["number"], review_comment(verdict, round_no, sha))
+    return verdict
+
+
+CONFLICT_MARK = "board-agent:conflict:"
+
+
+def merge_conflicts(base: str, head: str) -> List[str]:
+    """Files that conflict when merging origin/<head> into origin/<base> (empty = merges cleanly).
+
+    ``git merge-tree --write-tree`` does the merge in memory: no checkout, no working tree touched.
+    """
+    git("fetch", "--quiet", "origin", f"+refs/heads/{head}:refs/remotes/origin/{head}",
+        f"+refs/heads/{base}:refs/remotes/origin/{base}")
+    proc = subprocess.run(["git", "merge-tree", "--write-tree", "--name-only", "--no-messages",
+                           f"origin/{base}", f"origin/{head}"], capture_output=True, text=True)
+    if proc.returncode == 0:
+        return []
+    if proc.returncode == 1:          # conflicts: line 1 is the tree id, then one conflicted path per line
+        return [p for p in proc.stdout.splitlines()[1:] if p.strip()] or ["(unknown files)"]
+    raise RuntimeError(f"git merge-tree failed: {(proc.stdout + proc.stderr)[-500:]}")
+
+
+def hand_conflict_to_human(scm, issue: Dict, change: Dict, files: List[str]) -> str:
+    """The agent never resolves merge conflicts: flag the MR/PR and the issue for a human, once per head."""
+    sha = git("rev-parse", f"origin/{change['head']}").strip()
+    if not any(f"{CONFLICT_MARK}{sha}" in c["body"] for c in scm.change_comments(change["number"])):
+        listing = "\n".join(f"- `{f}`" for f in files[:30])
+        scm.comment_change(change["number"],
+                           f"🤖 **Merge conflict with `{change['base']}`: a human needs to resolve it.** The board agent "
+                           f"doesn't resolve conflicts, and won't review or merge this {scm.change_word} until they're "
+                           f"gone.\n\nConflicting files:\n{listing}\n\nAfter resolving, merge it yourself, or comment "
+                           f"`/fix <anything still to change>` to send it back through Ergo and the Opus review. "
+                           f"<!-- {CONFLICT_MARK}{sha} -->")
+        for i in change.get("issues") or [issue["number"]]:
+            scm.relabel(i, [CONFLICT], [])
+    return "merge_conflict"
+
+
+def review_loop(scm, aws, issue: Dict, head: str, base: str, coder_result: Dict) -> str:
+    """Opus reviews; on "request_changes" the Ergo coder fixes (up to REVIEW_ROUNDS); on approve, merge.
+
+    Auto-merge needs ALL of: AUTO_MERGE=1, Opus approved this exact head commit, the coder's and the
+    reviewer's verify runs passed, and the merge is pinned to that sha (a later push blocks it).
+    """
+    change = scm.find_change(head)
+    if change and (files := merge_conflicts(change["base"], head)):
+        return hand_conflict_to_human(scm, issue, change, files)
+    if change and CONFLICT in issue["labels"]:
+        scm.relabel(issue["number"], [], [CONFLICT])       # a human resolved it since the last run
+    if not env("REVIEWER_RUNTIME_ARN"):
+        return "no_reviewer"
+    rounds = int(env("REVIEW_ROUNDS", "2"))
+    n = issue["number"]
+    for round_no in range(1, rounds + 2):
+        change = scm.find_change(head)
+        if not change:
+            return "no_change_request"
+        if round_no > 1 and (files := merge_conflicts(change["base"], head)):   # base moved meanwhile
+            return hand_conflict_to_human(scm, issue, change, files)
+        try:
+            verdict = review_once(scm, aws, issue, change, coder_result, round_no)
+        except Exception as exc:  # noqa: BLE001 - leave it to a human
+            scm.comment_change(change["number"], f"🤖 Review failed: `{str(exc)[:500]}`. A human needs to review.")
+            return "review_error"
+        decision = verdict.get("decision")
+        if decision == "approve":
+            verified = coder_result.get("status") == "changes" and all(v["rc"] == 0 for v in verdict.get("verify") or [])
+            if auto_merge_enabled() and verified:
+                try:
+                    scm.mark_ready(change["number"])
+                    scm.merge(change["number"], verdict["sha"])
+                except Exception as exc:  # noqa: BLE001 - e.g. protected branch, pipeline still running
+                    if files := merge_conflicts(change["base"], head):   # the base moved after the review
+                        return hand_conflict_to_human(scm, issue, change, files)
+                    scm.comment_change(change["number"], f"🤖 Approved, but auto-merge failed: `{str(exc)[:500]}`")
+                    return "approved_not_merged"
+                for i in change.get("issues") or [n]:
+                    scm.comment(i, f"🤖 Merged {change['url']} after Claude Opus 5.5 approved it (round {round_no}).")
+                    scm.relabel(i, [], [REVIEW])
+                return "merged"
+            why = "AUTO_MERGE is off" if not auto_merge_enabled() else "some verify commands didn't pass"
+            scm.comment_change(change["number"], f"🤖 Approved by the reviewer; not merged automatically ({why}).")
+            return "approved"
+        if decision != "request_changes" or round_no > rounds:
+            scm.comment_change(change["number"], f"🤖 Still not approved after {rounds} fix round(s): a human needs to "
+                                                 f"look. Comment `/fix ...` to send the agent back in.")
+            return "needs_human"
+        ask = _findings_as_request(verdict)
+        try:
+            coder_result = fix_once(scm, aws, issue, change, ask, author="reviewer (Claude Opus 5.5)")
+        except Exception as exc:  # noqa: BLE001
+            scm.comment_change(change["number"], f"🤖 The coder couldn't address the review: `{str(exc)[:500]}`")
+            return "fix_failed"
+    return "needs_human"
+
+
+def _findings_as_request(verdict: Dict) -> str:
+    lines = [f"The reviewer (Claude Opus 5.5) requested changes: {verdict.get('summary', '')}"]
+    for f in verdict.get("findings") or []:
+        if f.get("severity") in ("blocker", "major", "minor"):
+            where = f"{f.get('file') or ''}{':' + str(f['line']) if f.get('line') else ''}"
+            lines.append(f"- [{f['severity']}] {where} {f.get('issue', '')} Fix: {f.get('fix', '')}".strip())
+    return "\n".join(lines)
 
 
 class Aws:
@@ -361,8 +841,8 @@ class Aws:
     def download(self, key: str, local: str) -> None:
         self.s3.download_file(self.bucket, key, local)
 
-    def invoke(self, payload: Dict, session: str) -> Dict:
-        resp = self.ac.invoke_agent_runtime(agentRuntimeArn=self.arn, runtimeSessionId=session[:100],
+    def invoke(self, payload: Dict, session: str, arn: str = "") -> Dict:
+        resp = self.ac.invoke_agent_runtime(agentRuntimeArn=arn or self.arn, runtimeSessionId=session[:100],
                                             payload=json.dumps(payload).encode(),
                                             contentType="application/json", accept="application/json")
         body = resp["response"].read() if hasattr(resp.get("response"), "read") else resp.get("response", b"")
@@ -386,22 +866,37 @@ class Aws:
 def main() -> int:
     scm = provider()
     scm.ensure_labels()
+    limit = int(env("AGENT_MAX_JOBS", "1"))
     if env("ISSUE_NUMBER"):
         issues = [i for i in [scm.get(int(env("ISSUE_NUMBER")))] if RUNNING not in i["labels"]]
     else:
-        issues = scm.candidates()[: int(env("AGENT_MAX_JOBS", "1"))]
-    if not issues:
-        log(f"no issue in {TRIGGER!r} waiting for the agent")
+        issues = scm.candidates()
+    fixes = [] if env("ISSUE_NUMBER") else pending_fixes(scm)
+    if not issues and not fixes:
+        log(f"no issue in {TRIGGER!r} and no /fix comment waiting for the agent")
         return 0
     aws = Aws()
-    failed = 0
-    for issue in issues:
+    failed = started = 0
+    for issue in issues:       # waiting issues don't use up the AGENT_MAX_JOBS budget
+        if started >= limit:
+            break
         log(f"starting #{issue['number']}: {issue['title']}")
         try:
-            log(f"#{issue['number']}: {run_issue(scm, issue, aws)}")
+            outcome = run_issue(scm, issue, aws)
+            log(f"#{issue['number']}: {outcome}")
+            started += outcome != DEFERRED
         except Exception as exc:  # noqa: BLE001 - reported on the issue already
             failed += 1
+            started += 1
             log(f"#{issue['number']} failed: {str(exc)[:500]}")
+    fixes = fixes[: max(0, limit - started)]
+    for fix in fixes:
+        log(f"starting /fix on {scm.change_word} {fix['number']} (issue #{fix['issue']}): {fix['ask'][:100]}")
+        try:
+            log(f"/fix {fix['number']}: {run_fix(scm, fix, aws)}")
+        except Exception as exc:  # noqa: BLE001 - reported on the MR/PR already
+            failed += 1
+            log(f"/fix {fix['number']} failed: {str(exc)[:500]}")
     return 1 if failed else 0
 
 

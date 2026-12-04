@@ -1,5 +1,5 @@
 {"Version": "2012-10-17", "Statement": [
-  {"Sid": "InvokeTheBoardAgent", "Effect": "Allow", "Action": "bedrock-agentcore:InvokeAgentRuntime",
-   "Resource": ["{{RUNTIME_ARN}}", "{{RUNTIME_ARN}}/*"]},
+  {"Sid": "InvokeTheBoardAgents", "Effect": "Allow", "Action": "bedrock-agentcore:InvokeAgentRuntime",
+   "Resource": ["{{RUNTIME_ARN}}", "{{RUNTIME_ARN}}/*", "{{REVIEWER_ARN}}", "{{REVIEWER_ARN}}/*"]},
   {"Sid": "JobFiles", "Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject"],
    "Resource": "arn:aws:s3:::{{BUCKET}}/agent-jobs/*"}]}

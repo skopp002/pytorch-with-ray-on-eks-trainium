@@ -46,6 +46,8 @@ class ScriptedRunner:
 
     def run(self, prompt, *, system_append, max_turns):
         assert "panel: 07" in prompt and "usecases/demo/panels/07_*" in prompt
+        if "BEGIN_PLAN" in prompt:                 # planner: no usable plan -> one task (fallback)
+            return RunResult(ok=True, subtype="success", text="just do it", turns=1)
         assert "AGENT RULES" in system_append
         with open(os.path.join(self.cwd, UC, "panels/07_ray/train.py"), "a") as fh:
             fh.write("print('SUCCESS')\n")
@@ -78,3 +80,143 @@ def test_failure_still_writes_result(tmp_path, monkeypatch):
                      make_runner=ScriptedRunner)
     assert res["status"] == "error" and "use case" in res["error"]
     assert (store / "output" / "result.json").exists() and (store / "output" / "result.patch").exists()
+
+
+def test_fix_prompt_carries_request_and_thread(tmp_path, monkeypatch):
+    import usecase as uc_mod
+    root = tmp_path / "repo" / UC
+    root.mkdir(parents=True)
+    (root / "usecase.yaml").write_text(MANIFEST)
+    uc = uc_mod.resolve(str(tmp_path / "repo"), [], "panel: 07")
+    prompt = worker.build_prompt({"mode": "fix", "issue_iid": 7, "title": "t", "body": "panel: 07",
+                                  "fix_request": "use 4 workers", "fix_author": "alice",
+                                  "review_comments": [{"author": "bob", "body": "nit", "path": "x.py"}],
+                                  "change_description": "prev"}, uc)
+    assert "FOLLOW-UP" in prompt and ">>> use 4 workers" in prompt and "bob on x.py: nit" in prompt
+    assert "usecases/demo/panels/07_*" in prompt
+
+
+class PlanningRunner:
+    """Planner returns two independent sub-tasks; each sub-task agent writes only its own file."""
+    plan = ('BEGIN_PLAN {"subtasks": ['
+            '{"id": "t1", "title": "Add train step log", "files": ["usecases/demo/panels/07_ray/train.py"]},'
+            '{"id": "t2", "title": "Add eval script", "files": ["usecases/demo/panels/07_ray/eval.py"]}]} END_PLAN')
+
+    def __init__(self, cwd, may_write, env):
+        self.cwd, self.may_write = cwd, may_write
+
+    def run(self, prompt, *, system_append, max_turns):
+        if "BEGIN_PLAN" in prompt:
+            assert not self.may_write(f"{UC}/panels/07_ray/train.py")          # planner is read-only
+            return RunResult(ok=True, subtype="success", text=self.plan, turns=2)
+        mine = "train.py" if "sub-task t1" in prompt else "eval.py"
+        assert self.may_write(f"{UC}/panels/07_ray/{mine}")
+        assert not self.may_write(f"{UC}/panels/07_ray/{'eval.py' if mine == 'train.py' else 'train.py'}")
+        with open(os.path.join(self.cwd, UC, "panels/07_ray", mine), "a") as fh:
+            fh.write(f"# {mine} by its own agent\n")
+        return RunResult(ok=True, subtype="success", text=f"did {mine}", turns=3)
+
+
+def test_plan_runs_subtasks_as_separate_commits_on_one_branch(tmp_path, monkeypatch):
+    monkeypatch.setattr(worker, "WORK", str(tmp_path / "work"))
+    store, fetch, put = make_store(tmp_path, {
+        f"{UC}/usecase.yaml": MANIFEST, f"{UC}/AGENT.md": "AGENT RULES\n",
+        f"{UC}/panels/07_ray/train.py": "x = 1\n"})
+    res = worker.run({"job_id": "7-2-plan", "issue_iid": 7, "title": "t", "body": "panel: 07", "labels": []},
+                     fetch=fetch, put=put, make_runner=PlanningRunner)
+    assert res["status"] == "changes", res
+    assert res["commits"] == ["Add train step log", "Add eval script"]
+    assert [t["status"] for t in res["subtasks"]] == ["done", "done"]
+    mbox = (store / "output" / "result.mbox").read_text()
+    assert mbox.count("Subject: [PATCH") == 2
+
+
+# ---------------------------------------------------------------- new use case: scaffold, venv, routing
+
+class ScaffoldingRunner:
+    """Session 1 writes the manifest files (and tries to overreach); session 2 writes the code + a test."""
+    calls = []
+
+    def __init__(self, cwd, may_write, env):
+        self.cwd, self.may_write, self.env = cwd, may_write, env
+
+    def run(self, prompt, *, system_append, max_turns):
+        root = os.path.join(self.cwd, "usecases/site")
+        if "STARTING a new use case" in system_append:
+            ScaffoldingRunner.calls.append("scaffold")
+            assert self.may_write("usecases/site/usecase.yaml") and not self.may_write("usecases/site/app.py")
+            os.makedirs(root, exist_ok=True)
+            with open(os.path.join(root, "usecase.yaml"), "w") as fh:
+                fh.write("name: site\ntitle: Site\nscope: {shared: ['**'], never: ['.state/**']}\n"
+                         f"verify:\n  - {{cmd: \"{sys.executable} -c 'import app'\", cwd: usecases/site}}\n")
+            with open(os.path.join(root, "AGENT.md"), "w") as fh:
+                fh.write("SITE RULES\n")
+            with open(os.path.join(root, "app.py"), "w") as fh:     # out of the scaffold's scope: reverted
+                fh.write("early\n")
+            return RunResult(ok=True, subtype="success", text="scaffolded", turns=2)
+        if "BEGIN_PLAN" in prompt:
+            return RunResult(ok=True, subtype="success", text="one task", turns=1)
+        ScaffoldingRunner.calls.append("code")
+        assert "SITE RULES" in system_append and "This use case is NEW" in prompt
+        with open(os.path.join(root, "app.py"), "w") as fh:
+            fh.write("X = 1\n")
+        return RunResult(ok=True, subtype="success", text="built it", turns=4)
+
+
+def test_new_usecase_is_scaffolded_then_built(tmp_path, monkeypatch):
+    monkeypatch.setattr(worker, "WORK", str(tmp_path / "work"))
+    monkeypatch.setattr(worker, "ensure_venv", lambda repo, uc, log: None)   # no pip in unit tests
+    ScaffoldingRunner.calls = []
+    store, fetch, put = make_store(tmp_path, {"README.md": "repo\n"})
+    res = worker.run({"job_id": "9-1-new", "issue_iid": 9, "title": "Static site", "body": "",
+                      "labels": ["usecase:site"]}, fetch=fetch, put=put, make_runner=ScaffoldingRunner)
+    assert res["status"] == "changes", res
+    assert ScaffoldingRunner.calls == ["scaffold", "code"] and res["new_usecase"]
+    assert res["commits"][0] == "Scaffold use case site"
+    assert {"usecases/site/usecase.yaml", "usecases/site/AGENT.md", "usecases/site/requirements.txt",
+            "usecases/site/README.md", "usecases/site/app.py"} <= set(res["files"])
+    assert sorted(res["scaffold"]["defaults_written"]) == ["README.md", "requirements.txt"]
+    assert "usecases/site/app.py" in res["scaffold"]["reverted"]
+    assert res["verify"][0]["rc"] == 0
+
+
+def test_ensure_venv_reuses_prebuilt_only_when_requirements_match(tmp_path, monkeypatch):
+    import hashlib
+    import usecase
+    monkeypatch.setattr(worker, "TESTENV_ROOT", str(tmp_path / "opt"))
+    monkeypatch.setattr(worker, "RUNTIME_VENVS", str(tmp_path / "rt"))
+    repo = tmp_path / "repo"
+    (repo / "usecases/demo").mkdir(parents=True)
+    (repo / "usecases/demo/requirements.txt").write_text("pytest\n")
+    pre = tmp_path / "opt/demo"
+    pre.mkdir(parents=True)
+    uc = usecase.UseCase(name="demo", root="usecases/demo", manifest={})
+    assert worker.ensure_venv(str(repo), uc, []) == str(pre)                 # no stamp: older image, trusted
+    (pre / ".requirements.sha256").write_text(hashlib.sha256(b"pytest\n").hexdigest())
+    assert worker.ensure_venv(str(repo), uc, []) == str(pre)                 # stamp matches
+    (repo / "usecases/demo/requirements.txt").write_text("pytest\nrequests==2.32.5\n")
+    sha = hashlib.sha256(b"pytest\nrequests==2.32.5\n").hexdigest()
+    built = tmp_path / "rt" / f"demo-{sha[:12]}"
+    built.mkdir(parents=True)
+    (built / ".ready").touch()                                                # already built for this sha
+    assert worker.ensure_venv(str(repo), uc, []) == str(built)
+
+
+def test_classify_picks_existing_or_new(tmp_path, monkeypatch):
+    import classify
+    monkeypatch.setattr(worker, "WORK", str(tmp_path / "work"))
+    store, fetch, put = make_store(tmp_path, {f"{UC}/usecase.yaml": MANIFEST, f"{UC}/README.md": "Demo comic\n"})
+
+    class Router:
+        def __init__(self, cwd, may_write, env):
+            assert not may_write(f"{UC}/README.md")                           # read-only
+        def run(self, prompt, *, system_append, max_turns):
+            assert "### demo" in prompt and "### site" in prompt and "being created" in prompt
+            return RunResult(ok=True, subtype="success", turns=2,
+                             text='BEGIN_USECASE {"usecase": "Site", "new": true, "reason": "same site"} END_USECASE')
+
+    res = classify.run({"job_id": "9-r", "issue_iid": 9, "title": "t", "body": "b",
+                        "branch_usecases": [{"name": "site", "title": "site: first"}]},
+                       fetch=fetch, put=put, make_runner=Router)
+    assert res == {"job_id": "9-r", "status": "classified", "usecase": "site", "new": False, "reason": "same site"}
+    assert classify.parse('BEGIN_USECASE {"usecase": "CloudFront App"} END_USECASE', ["demo"])["new"] is True

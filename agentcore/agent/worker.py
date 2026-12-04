@@ -15,6 +15,7 @@ and this worker writes
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -24,17 +25,22 @@ import tarfile
 import time
 from typing import Any, Callable, Dict, List
 
+import orchestrator
 import usecase
 
 logger = logging.getLogger(__name__)
 
 WORK = os.environ.get("AGENT_WORK_DIR", "/tmp/work")
-TESTENV_ROOT = os.environ.get("TESTENV_ROOT", "/opt/testenv")
+TESTENV_ROOT = os.environ.get("TESTENV_ROOT", "/opt/testenv")          # venvs baked into the image
+RUNTIME_VENVS = os.environ.get("RUNTIME_VENV_ROOT", "/tmp/testenv")     # venvs built for new/changed requirements
+VENV_TIMEOUT = int(os.environ.get("AGENT_VENV_TIMEOUT", "1200"))
+TORCH_CPU_INDEX = "https://download.pytorch.org/whl/cpu"
 VERIFY_TIMEOUT = int(os.environ.get("AGENT_VERIFY_TIMEOUT", "1800"))
 SETUP_TIMEOUT = int(os.environ.get("AGENT_SETUP_TIMEOUT", "600"))
 TAIL = 3000
 
-SYSTEM_RULES = """You are a coding agent working on ONE GitLab issue, unattended, in a fresh checkout.
+SYSTEM_RULES = """You are a coding agent working on ONE issue (or a /fix request on your own merge request),
+unattended, in a fresh checkout.
 - Make the smallest complete change that resolves the issue. Stay inside the use-case scope given
   below. Edits outside it are refused, and you should name them in your summary instead.
 - Run the use case's tests yourself (python -m pytest ...) before you finish. The harness runs the
@@ -61,15 +67,60 @@ def _git(repo: str, *args: str) -> str:
     return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True).stdout
 
 
-def test_env(uc: "usecase.UseCase") -> Dict[str, str]:
-    """Env for setup/verify: the use case's own venv first on PATH, and no credentials."""
-    env = {k: v for k, v in os.environ.items()
-           if not k.startswith(("AWS_", "ANTHROPIC_", "LITELLM_", "ERGO_", "CLAUDE_"))}
-    venv_bin = os.path.join(TESTENV_ROOT, uc.name, "bin")
+def _clean_env() -> Dict[str, str]:
+    return {k: v for k, v in os.environ.items()
+            if not k.startswith(("AWS_", "ANTHROPIC_", "LITELLM_", "ERGO_", "CLAUDE_"))}
+
+
+def test_env(uc: "usecase.UseCase", venv: str | None = None) -> Dict[str, str]:
+    """Env for setup/verify: the use case's venv first on PATH, and no credentials."""
+    env = _clean_env()
+    venv_bin = os.path.join(venv or os.path.join(TESTENV_ROOT, uc.name), "bin")
     if os.path.isdir(venv_bin):
         env["PATH"] = venv_bin + os.pathsep + env.get("PATH", "")
         env["VIRTUAL_ENV"] = os.path.dirname(venv_bin)
     return env
+
+
+def requirements_path(repo: str, uc: "usecase.UseCase") -> str:
+    rel = (uc.manifest.get("test_env") or {}).get("requirements") or f"{uc.root}/requirements.txt"
+    return os.path.join(repo, rel)
+
+
+def ensure_venv(repo: str, uc: "usecase.UseCase", log: List[Dict[str, Any]]) -> str | None:
+    """The venv for this use case's requirements.txt AS IT IS IN THIS CHECKOUT.
+
+    The image's prebuilt venv when its requirements are unchanged (Dockerfile records their sha256);
+    otherwise (a new use case, or the branch changed requirements.txt) one built here under
+    RUNTIME_VENVS, keyed by that sha. pip runs with no credentials in its environment.
+    """
+    prebuilt = os.path.join(TESTENV_ROOT, uc.name)
+    req = requirements_path(repo, uc)
+    if not os.path.isfile(req):
+        return prebuilt if os.path.isdir(prebuilt) else None
+    text = open(req, "rb").read()
+    sha = hashlib.sha256(text).hexdigest()
+    stamp = os.path.join(prebuilt, ".requirements.sha256")
+    if os.path.isdir(prebuilt) and (not os.path.isfile(stamp) or open(stamp).read().strip() == sha):
+        return prebuilt   # no stamp = an older image: trust it rather than rebuild torch at runtime
+    target = os.path.join(RUNTIME_VENVS, f"{uc.name}-{sha[:12]}")
+    if os.path.isfile(os.path.join(target, ".ready")):
+        return target
+    shutil.rmtree(target, ignore_errors=True)
+    env = _clean_env()
+    pip = os.path.join(target, "bin", "pip")
+    steps = [["python3", "-m", "venv", target]]
+    torch = next((l.split("#")[0].strip() for l in text.decode().splitlines() if l.strip().startswith("torch==")), "")
+    if torch:   # CPU wheels: PyPI's arm64 torch drags in GBs of CUDA the microVM can't use
+        steps.append([pip, "install", "-q", "--index-url", TORCH_CPU_INDEX, torch])
+    steps += [[pip, "install", "-q", "-r", req], [pip, "install", "-q", "pytest"]]
+    for cmd in steps:
+        r = _sh(cmd, repo, timeout=VENV_TIMEOUT, env=env)
+        log.append({"cmd": " ".join(cmd[:3] + (["..."] if len(cmd) > 3 else [])), **r})
+        if r["rc"]:
+            raise RuntimeError(f"building the test venv from {os.path.relpath(req, repo)} failed:\n{r['tail'][-1500:]}")
+    open(os.path.join(target, ".ready"), "w").close()
+    return target
 
 
 def prepare_repo(tarball: str, dest: str) -> str:
@@ -84,20 +135,80 @@ def prepare_repo(tarball: str, dest: str) -> str:
     return dest
 
 
-def enforce_scope(repo: str, uc: "usecase.UseCase") -> List[str]:
-    """Undo every change outside the issue's scope. Returns the reverted paths."""
+def revert_outside(repo: str, may_write: Callable[[str], bool], ref: str = "base") -> List[str]:
+    """Undo every change (vs ``ref``) that ``may_write`` rejects. Returns the reverted paths."""
     _git(repo, "add", "-A")
-    changed = [line for line in _git(repo, "diff", "--cached", "--name-only", "base").splitlines() if line]
-    reverted = [p for p in changed if not usecase.may_write(uc, p)]
+    changed = [line for line in _git(repo, "diff", "--cached", "--name-only", ref).splitlines() if line]
+    reverted = [p for p in changed if not may_write(p)]
     for path in reverted:
-        _git(repo, "reset", "-q", "base", "--", path)
-        tracked = subprocess.run(["git", "cat-file", "-e", f"base:{path}"], cwd=repo,
+        _git(repo, "reset", "-q", ref, "--", path)
+        tracked = subprocess.run(["git", "cat-file", "-e", f"{ref}:{path}"], cwd=repo,
                                  capture_output=True).returncode == 0
         if tracked:
-            _git(repo, "checkout", "-q", "base", "--", path)
+            _git(repo, "checkout", "-q", ref, "--", path)
         elif os.path.exists(os.path.join(repo, path)):
             os.remove(os.path.join(repo, path))
     return reverted
+
+
+def enforce_scope(repo: str, uc: "usecase.UseCase") -> List[str]:
+    return revert_outside(repo, lambda p: usecase.may_write(uc, p))
+
+
+SCAFFOLD_FILES = ("usecase.yaml", "AGENT.md", "requirements.txt", "README.md")
+
+SCAFFOLD_RULES = """You are STARTING a new use case of this repository. In this session write ONLY these four
+files in the use-case folder named below; the code comes in the next session, which reads them:
+- usecase.yaml   the manifest the harness reads. Keep this shape (paths in scope are relative to the folder):
+    name: <folder name>
+    title: "<one line>"
+    scope:
+      shared: ["**"]
+      never: [".state/**", ".venv/**"]
+    test_env:
+      python: "3.12"
+      requirements: usecases/<folder name>/requirements.txt
+      setup: []          # commands run before the tests; local emulators only, never real AWS
+    verify:              # offline tests that must pass after every change
+      - {cmd: "python -m pytest -q", cwd: "usecases/<folder name>"}
+    max_turns: 80
+- requirements.txt  every package the code AND its offline tests need, pinned with ==, including pytest.
+  Tests mock or emulate the cloud (e.g. moto, CDK assertions): the harness has no AWS credentials.
+- AGENT.md       rules for the coding agents that work here later: layout, how to run the tests offline,
+  conventions, and what is human-only (deploying, anything that creates billable resources).
+- README.md      what the use case is, its layout, how to test it offline, and how a human deploys it.
+Look at the existing use cases for style. Finish with a two-line summary."""
+
+
+def scaffold(repo: str, job: Dict[str, Any], uc: "usecase.UseCase", make_runner: Callable[..., Any]) -> Dict[str, Any]:
+    """Phase 1 of a NEW use case: Ergo writes its manifest files, the harness checks and commits them."""
+    files = {f"{uc.root}/{f}" for f in SCAFFOLD_FILES}
+    allowed = lambda p: p in files  # noqa: E731
+    others = ", ".join(usecase.list_usecases(repo)) or "(none)"
+    prompt = (f"Issue #{job['issue_iid']}: {job['title']}\n\n{job.get('body') or '(no description)'}\n\n"
+              f"---\nNew use-case folder: {uc.root}/ (folder name: {uc.name})\nWrite only: "
+              f"{', '.join(sorted(files))}\nExisting use cases, for style: {others}\n")
+    session = make_runner(repo, allowed, {}).run(prompt, system_append=SCAFFOLD_RULES, max_turns=30)
+    reverted = revert_outside(repo, allowed, "work")
+    root = os.path.join(repo, uc.root)
+    os.makedirs(root, exist_ok=True)
+    filled = []
+    if not os.path.isfile(os.path.join(root, "usecase.yaml")):
+        import yaml
+        with open(os.path.join(root, "usecase.yaml"), "w") as fh:
+            yaml.safe_dump({**usecase.default_manifest(uc.name), "title": job["title"][:120]}, fh, sort_keys=False)
+        filled.append("usecase.yaml")
+    defaults = {"requirements.txt": "pytest\n", "AGENT.md": f"# {uc.name}\n\nTests run offline: `python -m pytest -q`.\n",
+                "README.md": f"# {uc.name}\n\n{job['title']}\n"}
+    for name, text in defaults.items():
+        if not os.path.isfile(os.path.join(root, name)):
+            with open(os.path.join(root, name), "w") as fh:
+                fh.write(text)
+            filled.append(name)
+    _git(repo, "add", "-A")
+    _git(repo, *orchestrator.IDENT, "commit", "-q", "-m", f"Scaffold use case {uc.name}\n\nFor #{job['issue_iid']}.")
+    return {"summary": session.text[-1500:], "ok": session.ok, "turns": session.turns, "reverted": reverted,
+            "denied": session.denied, "defaults_written": filled}
 
 
 def build_prompt(job: Dict[str, Any], uc: "usecase.UseCase") -> str:
@@ -105,11 +216,26 @@ def build_prompt(job: Dict[str, Any], uc: "usecase.UseCase") -> str:
     never = "\n".join(f"  - {g}" for g in uc.never)
     checks = "\n".join(f"  - (cd {v.get('cwd', '.')} && {v['cmd']})" for v in usecase.verify_commands(uc))
     param = f"{uc.manifest.get('issue_param')}: {uc.param}\n" if uc.param else ""
-    return (f"GitLab issue #{job['issue_iid']}: {job['title']}\n{job.get('web_url', '')}\n\n"
-            f"{job.get('body') or '(no description)'}\n\n---\n"
-            f"Use case: {uc.name} ({uc.root})\n{param}"
-            f"You may create or edit files matching:\n{scope}\nNever touch:\n{never}\n"
-            f"Verify commands the harness will run afterwards:\n{checks or '  (none)'}\n")
+    state = ""
+    if job.get("new_usecase"):
+        state = ("This use case is NEW: its first commit (usecase.yaml, AGENT.md, requirements.txt, README.md) was "
+                 "written moments ago from this issue. Now build what the issue asks, following them; update "
+                 "them if the code needs it (e.g. a missing pinned requirement).\n")
+    footer = (f"---\n{state}Use case: {uc.name} ({uc.root})\n{param}"
+              f"You may create or edit files matching:\n{scope}\nNever touch:\n{never}\n"
+              f"Verify commands the harness will run afterwards:\n{checks or '  (none)'}\n")
+    issue = (f"Issue #{job['issue_iid']}: {job['title']}\n\n{job.get('body') or '(no description)'}\n\n")
+    if job.get("mode") == "fix":
+        thread = "\n".join(f"- {c['author']}{' on ' + c['path'] if c.get('path') else ''}: {c['body']}"
+                           for c in job.get("review_comments") or []) or "(none)"
+        return ("FOLLOW-UP on your own merge request. This checkout is its branch: your earlier work for the "
+                "issue is already here. Keep it, and change only what the request below asks for.\n\n"
+                f"Requested by {job.get('fix_author', 'the issue author')} ({job.get('web_url', '')}):\n"
+                f">>> {job['fix_request'] or '(no details: re-check the review comments and failing verify output)'}\n\n"
+                f"Earlier review comments on the merge request:\n{thread}\n\n"
+                f"The merge request description (the previous run's report):\n{job.get('change_description') or '(none)'}\n\n"
+                f"Original {issue}{footer}")
+    return f"{issue}{job.get('web_url', '')}\n\n{footer}"
 
 
 def run(job: Dict[str, Any], *, fetch: Callable[[str, str], None], put: Callable[[str, str], None],
@@ -121,45 +247,80 @@ def run(job: Dict[str, Any], *, fetch: Callable[[str, str], None], put: Callable
     result: Dict[str, Any] = {"job_id": jid, "status": "error", "summary": "", "files": [],
                               "reverted": [], "verify": [], "setup": [], "denied": []}
     patch_path = os.path.join(base, "result.patch")
+    mbox_path = os.path.join(base, "result.mbox")      # the commit series (git format-patch)
     open(patch_path, "w").close()
+    open(mbox_path, "w").close()
     try:
         fetch("input/repo.tar.gz", os.path.join(base, "repo.tar.gz"))
         repo = prepare_repo(os.path.join(base, "repo.tar.gz"), os.path.join(base, "repo"))
-        uc = usecase.resolve(repo, job.get("labels") or [], job.get("body") or "")
+        labels, body = job.get("labels") or [], job.get("body") or ""
+        uc = usecase.resolve(repo, labels, body)
+        _git(repo, "checkout", "-q", "-b", "work")
+        if uc.new:
+            # A use case with no folder yet: Ergo writes usecase.yaml/AGENT.md/requirements.txt/README.md
+            # first (one commit), then the run continues with the scope and tests it just declared.
+            result["scaffold"] = scaffold(repo, job, uc, make_runner)
+            uc = usecase.resolve(repo, labels, body, allow_new=False)
+            result["new_usecase"] = job["new_usecase"] = True
         result.update(usecase=uc.name, param=uc.param, scope=uc.allowed)
         uc_dir = os.path.join(repo, uc.root)
-        env = test_env(uc)
+        env = test_env(uc, ensure_venv(repo, uc, result["setup"]))
         for cmd in uc.setup:
             result["setup"].append({"cmd": cmd, **_sh(cmd, uc_dir, timeout=SETUP_TIMEOUT, env=env)})
 
-        runner = make_runner(repo, lambda p: usecase.may_write(uc, p),
-                             {"PATH": env["PATH"], **({"VIRTUAL_ENV": env["VIRTUAL_ENV"]} if "VIRTUAL_ENV" in env else {})})
-        session = runner.run(build_prompt(job, uc), system_append=SYSTEM_RULES + "\n\n" + uc.agent_md,
-                             max_turns=uc.max_turns)
-        result.update(summary=session.text.strip(), turns=session.turns, denied=session.denied,
-                      session_ok=session.ok, session_subtype=session.subtype)
+        runner_env = {"PATH": env["PATH"], **({"VIRTUAL_ENV": env["VIRTUAL_ENV"]} if "VIRTUAL_ENV" in env else {})}
+        shared = [os.path.join(uc.root, d) for d in (uc.manifest.get("test_env") or {}).get("shared_state", [".state"])]
 
-        result["reverted"] = enforce_scope(repo, uc)
+        def make_task_runner(cwd, may_write, renv):
+            # Sub-task worktrees see the setup's local state (e.g. the laptop emulator's .state/).
+            for rel in shared:
+                src, dst = os.path.join(repo, rel), os.path.join(cwd, rel)
+                if cwd != repo and os.path.isdir(src) and not os.path.exists(dst):
+                    os.makedirs(os.path.dirname(dst), exist_ok=True)
+                    os.symlink(src, dst)
+            return make_runner(cwd, may_write, renv)
+
+        title = f"Resolve #{job['issue_iid']}: {job['title']}"[:120] if job.get("mode") != "fix" \
+            else f"Address /fix: {(job.get('fix_request') or 'review feedback')[:100]}"
+        plan = orchestrator.run(
+            repo, base_prompt=build_prompt(job, uc), system_append=SYSTEM_RULES + "\n\n" + uc.agent_md,
+            max_turns=uc.max_turns, may_write=lambda p: usecase.may_write(uc, p),
+            make_runner=make_task_runner, runner_env=runner_env,
+            # Shared-state symlinks are reverted like any out-of-scope path, just not reported as edits.
+            enforce=lambda path, allowed, ref: [p for p in revert_outside(path, allowed, ref)
+                                                if not any(p == r or p.startswith(r + "/") for r in shared)],
+            default_title=title)
+        sc = result.get("scaffold") or {}
+        result.update(summary=plan["summary"], turns=plan["turns"] + sc.get("turns", 0),
+                      denied=sc.get("denied", []) + plan["denied"], reverted=sc.get("reverted", []) + plan["reverted"], subtasks=plan["subtasks"], plan_note=plan["plan_note"],
+                      session_ok=plan["ok"])
+
+        # The session may have changed requirements.txt: verify in a venv that matches the final one.
+        env = test_env(uc, ensure_venv(repo, uc, result["setup"]))
         for v in usecase.verify_commands(uc):
             cwd = os.path.join(repo, v.get("cwd", "."))
             result["verify"].append({"cmd": v["cmd"], "cwd": v.get("cwd", "."),
                                      **_sh(v["cmd"], cwd, timeout=VERIFY_TIMEOUT, env=env)})
-        # Verify may leave caches/state behind: only the scoped source change is the result.
-        enforce_scope(repo, uc)
-        _git(repo, "add", "-A")
-        result["files"] = [p for p in _git(repo, "diff", "--cached", "--name-only", "base").splitlines() if p]
+        # The result is the commits only: drop whatever verify left in the working tree.
+        _git(repo, "reset", "-q", "--hard", "HEAD")
+        _git(repo, "clean", "-q", "-fd")
+        result["files"] = [p for p in _git(repo, "diff", "--name-only", "base", "work").splitlines() if p]
+        result["commits"] = _git(repo, "log", "--reverse", "--format=%s", "base..work").splitlines()
         with open(patch_path, "w") as fh:
-            fh.write(_git(repo, "diff", "--cached", "--binary", "base"))
+            fh.write(_git(repo, "diff", "--binary", "base", "work"))
+        with open(mbox_path, "w") as fh:
+            fh.write(_git(repo, "format-patch", "--binary", "--stdout", "base..work") if result["commits"] else "")
         passed = all(v["rc"] == 0 for v in result["verify"])
         if not result["files"]:
             result["status"] = "no_changes"
         else:
-            result["status"] = "changes" if passed and session.ok else "changes_unverified"
+            result["status"] = "changes" if passed and plan["ok"] else "changes_unverified"
     except Exception as exc:  # noqa: BLE001 - reported to the issue by the runner
         logger.exception("job %s failed", jid)
         result["error"] = f"{type(exc).__name__}: {exc}"[:2000]
     finally:
         put(patch_path, "output/result.patch")
+        put(mbox_path, "output/result.mbox")
         result_path = os.path.join(base, "result.json")
         with open(result_path, "w") as fh:
             json.dump(result, fh, indent=1)
