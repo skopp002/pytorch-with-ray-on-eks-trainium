@@ -1,5 +1,8 @@
 # Who Really Runs Your Training Job? — PyTorch + Ray on EKS, HyperPod and Trainium
 
+> **Disclaimer.** This use case was built with **Claude Opus 5.5** (in Claude Code), not by the repo's
+> Ergo-powered board agent. The agent extends it through merge requests; see the [root README](../../README.md).
+
 The comic *Ray-EKS-Sagemaker-Comic.pdf*, as a notebook you can run. Each of its 13 panels
 is backed by a script, and **every script runs on this laptop**, against an emulated AWS
 account and a local 3-node Ray cluster. You don't need an AWS account, a GPU or Docker.

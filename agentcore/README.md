@@ -43,7 +43,7 @@ On GitHub, the same script runs in Actions with OIDC.
 
 ## Set up on GitLab (gitlab.aws.dev)
 Done already: the role `gitlab-ci-agent-bridge` (trusted by the credential vendor's jump role for
-`skoppar/learn-pytorch-ray-eks-with-ergo`, user `skoppar`) and the board list **In Progress**.
+`skoppar/sample-ergo-solution-builder`, user `skoppar`) and the board list **In Progress**.
 
 1. **Deploy** (you run this; it creates billable resources, small when idle):
    ```bash
