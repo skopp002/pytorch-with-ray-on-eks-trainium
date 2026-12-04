@@ -526,3 +526,30 @@ def test_scoreboard_render_first_try_and_score_columns():
     assert "60 → 88" in page and "Add \\| pipe" in page and "100% (1/1)" in page
     assert scoreboard.to_csv([rec]).splitlines()[1].startswith("5,")
     assert "no agent runs yet" in scoreboard.render([])
+
+
+def test_result_not_written_yet_is_waited_for_even_as_access_denied(monkeypatch):
+    """Without s3:ListBucket, S3 reports a missing key as AccessDenied: that means "not yet", not a failure."""
+    from botocore.exceptions import ClientError
+    monkeypatch.setattr(board_poll.time, "sleep", lambda s: None)
+
+    class S3:
+        class exceptions:
+            NoSuchKey = type("NoSuchKey", (Exception,), {})
+        calls = 0
+
+        def get_object(self, Bucket, Key):
+            S3.calls += 1
+            if S3.calls == 1:
+                raise ClientError({"Error": {"Code": "AccessDenied"}}, "GetObject")
+            if S3.calls == 2:
+                raise S3.exceptions.NoSuchKey()
+            return {"Body": __import__("io").BytesIO(b'{"status": "changes"}')}
+
+    aws = object.__new__(board_poll.Aws)
+    aws.s3, aws.bucket = S3(), "b"
+    assert aws.wait_result("agent-jobs/x/output/result.json", 1) == {"status": "changes"} and S3.calls == 3
+    S3.get_object = lambda self, Bucket, Key: (_ for _ in ()).throw(
+        ClientError({"Error": {"Code": "InvalidBucketName"}}, "GetObject"))
+    with pytest.raises(ClientError):
+        aws.wait_result("k", 1)
