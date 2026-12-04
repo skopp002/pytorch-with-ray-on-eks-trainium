@@ -18,6 +18,18 @@ def origin_git(origin, *args):
     return subprocess.run(["git", "--git-dir", str(origin), *args], capture_output=True, text=True).stdout
 
 
+BRIDGE_VARS = ("AGENT_RUNTIME_ARN", "REVIEWER_RUNTIME_ARN", "AGENT_JOBS_BUCKET", "AUTO_MERGE", "AGENT_FIX_USERS",
+               "AGENT_BASE_BRANCH", "REVIEW_ROUNDS", "ISSUE_NUMBER", "AGENT_MAX_ISSUES", "AGENT_MAX_JOBS", "AGENT_WAIT_MINUTES", "SCOREBOARD")
+
+
+@pytest.fixture(autouse=True)
+def bridge_env(monkeypatch):
+    """Every test sees the same bridge settings, whatever the CI runner's project variables are."""
+    for var in BRIDGE_VARS:
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("AGENT_RUNTIME_ARN", "arn:coder")
+
+
 @pytest.fixture
 def repo(tmp_path, monkeypatch):
     origin, work = tmp_path / "origin.git", tmp_path / "work"
@@ -28,8 +40,6 @@ def repo(tmp_path, monkeypatch):
     sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init", cwd=work)
     sh("git", "push", "-q", "origin", "HEAD:main", cwd=work)
     monkeypatch.chdir(work)
-    for var in ("REVIEWER_RUNTIME_ARN", "AUTO_MERGE", "AGENT_FIX_USERS"):
-        monkeypatch.delenv(var, raising=False)
     return origin, work
 
 
@@ -66,6 +76,9 @@ class FakeScm:
     def agent_changes(self):
         return [c for c in (board_poll._change(m["number"], head, m["base"], f"https://example/mr/{m['number']}",
                                                m["title"], m["description"]) for head, m in self.mrs.items()) if c]
+
+    def change_state(self, number):
+        return getattr(self, "states", {}).get(number, "opened")
 
     def find_change(self, head):
         return next((c for c in self.agent_changes() if c["head"] == head), None)
@@ -373,7 +386,7 @@ def test_review_changes_go_back_to_ergo_then_merge(repo, monkeypatch):
     aws = FakeAws(patch("a.txt", "one", "two"), patch("t.txt", None, "test"), reviews=[CHANGES, APPROVE])
     board_poll.run_issue(scm, ISSUE, aws)
     assert [j["mode"] for j in aws.jobs] == ["issue", "review", "fix", "review"]
-    assert "no test" in aws.jobs[2]["fix_request"] and aws.invoked[2]["arn"] == ""   # the fix ran on Ergo
+    assert "no test" in aws.jobs[2]["fix_request"] and aws.invoked[2]["arn"] == "arn:coder"   # the fix ran on Ergo
     assert scm.merged and scm.merged[0][1] == origin_git(origin, "rev-parse", "agent/3-demo-app").strip()
 
 
@@ -449,3 +462,67 @@ def test_resolved_conflict_clears_the_label(repo):
     board_poll.review_loop(scm, FakeAws(), {**ISSUE, "labels": ISSUE["labels"] + ["Merge Conflict"]},
                            "agent/3-demo-app", "main", {"status": "changes"})
     assert (3, (), ("Merge Conflict",)) in scm.labels
+
+
+SCORED = {**APPROVE, "score": 84, "scores": {"correctness": 5, "tests": 4, "scope_safety": 5, "code_quality": 4,
+                                             "docs": 3}}
+
+
+def scoreboard_file(origin, path):
+    return subprocess.run(["git", "--git-dir", str(origin), "show", f"scoreboard:{path}"],
+                          capture_output=True, text=True).stdout
+
+
+def test_run_is_recorded_on_the_scoreboard_branch_with_the_opus_score(repo, monkeypatch):
+    origin, _ = repo
+    monkeypatch.setenv("REVIEWER_RUNTIME_ARN", "arn:reviewer")
+    scm = FakeScm(origin)
+    board_poll.run_issue(scm, ISSUE, FakeAws(patch("a.txt", "one", "two"), reviews=[SCORED]))
+    rec = json.loads(scoreboard_file(origin, "runs/3.json"))
+    assert rec["outcome"] == "merged" and rec["branch"] == "agent/3-demo-app" and rec["mr"]["number"] == 10
+    assert rec["attempts"][0]["reviews"][0]["score"] == 84
+    page = scoreboard_file(origin, "SCOREBOARD.md")
+    assert "#3" in page and "✅ merged" in page and "| 84 |" in page
+    assert "84" in scoreboard_file(origin, "scoreboard.csv")
+    assert "Quality score: 84/100" in "".join(scm.notes)         # also on the MR
+    assert origin_git(origin, "rev-parse", "main").strip() == origin_git(origin, "rev-parse", "main~0").strip()
+    assert "SCOREBOARD.md" not in origin_git(origin, "ls-tree", "--name-only", "main")   # never on main
+
+
+def test_refresh_marks_mrs_merged_by_people(repo, monkeypatch):
+    origin, _ = repo
+    monkeypatch.setenv("AUTO_MERGE", "0")
+    monkeypatch.setenv("REVIEWER_RUNTIME_ARN", "arn:reviewer")
+    scm = FakeScm(origin)
+    board_poll.run_issue(scm, ISSUE, FakeAws(patch("a.txt", "one", "two"), reviews=[SCORED]))
+    assert json.loads(scoreboard_file(origin, "runs/3.json"))["outcome"] == "approved"
+    scm.states = {10: "merged"}
+    board_poll.refresh_scoreboard(scm)
+    rec = json.loads(scoreboard_file(origin, "runs/3.json"))
+    assert rec["outcome"] == "merged" and rec["merged_by"] == "human"
+
+
+def test_scoreboard_never_breaks_the_issue_run(repo, monkeypatch):
+    origin, _ = repo
+    scm = FakeScm(origin)
+    monkeypatch.setattr(board_poll, "publish_scoreboard", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("x")))
+    board_poll.run_issue(scm, ISSUE, FakeAws(patch("a.txt", "one", "two")))
+    assert "agent/3-demo-app" in scm.mrs
+
+
+def test_scoreboard_render_first_try_and_score_columns():
+    import scoreboard
+    rec = {"issue": 5, "title": "Add | pipe", "usecase": "demo", "outcome": "merged",
+           "attempts": [{"kind": "issue", "started": "2026-12-04T10:00:00Z", "finished": "2026-12-04T10:30:00Z",
+                         "coder": {"tests_passed": True, "commits": 2, "turns": 30, "subtasks_done": 2,
+                                   "subtasks_planned": 2, "model": "global.amazon.ergo-1.0"},
+                         "reviews": [{"round": 1, "decision": "request_changes", "score": 60,
+                                      "findings": {"major": 1}},
+                                     {"round": 2, "decision": "approve", "score": 88, "findings": {}}]}]}
+    s = scoreboard.stats(rec)
+    assert (s["first_tests"], s["first_review"], s["rounds_to_approval"]) == (True, "request_changes", 2)
+    assert (s["first_score"], s["final_score"], s["minutes"]) == (60, 88, 30.0)
+    page = scoreboard.render([rec])
+    assert "60 → 88" in page and "Add \\| pipe" in page and "100% (1/1)" in page
+    assert scoreboard.to_csv([rec]).splitlines()[1].startswith("5,")
+    assert "no agent runs yet" in scoreboard.render([])

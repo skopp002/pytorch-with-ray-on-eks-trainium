@@ -8,6 +8,7 @@ Bedrock, and writes are scoped by the issue's use case instead of a declared fil
 from __future__ import annotations
 
 import asyncio
+import collections
 import logging
 import os
 from dataclasses import dataclass, field
@@ -61,6 +62,16 @@ class ClaudeRunner:
             "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "1",
         }
 
+    def tools(self):
+        """(allowed, disallowed). The REVIEWER (Claude) gets no write tool at all: Claude never changes code.
+
+        It can read, search and run the tests (Bash, under the same allowlist); its runtime returns only a
+        verdict, and the bridge never applies anything from it. Only the coder (Ergo) can edit files.
+        """
+        if self.bedrock_model:
+            return list(guard.READ_TOOLS), guard.BLOCKED_TOOLS + guard.WRITE_TOOLS
+        return guard.READ_TOOLS + guard.WRITE_TOOLS, list(guard.BLOCKED_TOOLS)
+
     def run(self, prompt: str, *, system_append: str, max_turns: int = 60) -> RunResult:
         if self.proxy is not None:
             self.proxy.ensure()
@@ -70,6 +81,11 @@ class ClaudeRunner:
         from claude_agent_sdk import ClaudeAgentOptions, HookMatcher, ResultMessage, query
 
         denied: List[str] = []
+        stderr_tail: collections.deque = collections.deque(maxlen=80)   # the CLI's own error, if it dies
+
+        def on_stderr(line: str) -> None:
+            stderr_tail.append(line.rstrip())
+            logger.debug("claude: %s", line.rstrip())
 
         async def pre_tool(input_data, tool_use_id, context):  # noqa: ARG001 - SDK signature
             reason = guard.check_tool(input_data.get("tool_name", ""), input_data.get("tool_input") or {},
@@ -91,18 +107,23 @@ class ClaudeRunner:
             model=self.bedrock_model or ergo_proxy.MODEL,
             settings=self.proxy.settings_path if self.proxy is not None else None,
             system_prompt={"type": "preset", "preset": "claude_code", "append": system_append},
-            allowed_tools=guard.READ_TOOLS + guard.WRITE_TOOLS,
-            disallowed_tools=guard.BLOCKED_TOOLS,
+            allowed_tools=self.tools()[0],
+            disallowed_tools=self.tools()[1],
             permission_mode="dontAsk",
             hooks={"PreToolUse": [HookMatcher(hooks=[pre_tool])]},
             setting_sources=["project"],
             max_turns=max_turns,
-            stderr=lambda line: logger.debug("claude: %s", line),
+            stderr=on_stderr,
         )
         final = None
-        async for message in query(prompt=prompt, options=options):
-            if isinstance(message, ResultMessage):
-                final = message
+        try:
+            async for message in query(prompt=prompt, options=options):
+                if isinstance(message, ResultMessage):
+                    final = message
+        except Exception as exc:
+            tail = "\n".join(stderr_tail)[-2000:] or "(no stderr)"
+            logger.error("Claude Code CLI failed: %s\n%s", exc, tail)
+            raise RuntimeError(f"Claude Code CLI failed: {exc}\nCLI stderr (tail):\n{tail}") from exc
         if final is None:
             return RunResult(ok=False, subtype="no_result", denied=denied,
                              errors=["session ended without a result"])

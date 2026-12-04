@@ -3,6 +3,9 @@
 #   board-agent        scheduled: issues in "In Progress" -> AgentCore coding agent (Ergo) -> MR, and
 #                      `/fix <what to change>` comments by the issues' authors on agent MRs -> new commits;
 #                      Opus 5.5 reviews each MR and, with AUTO_MERGE=1, merges what it approved
+#   scoreboard         on every push to the default branch (= every merged MR): refresh the Ergo scoreboard
+#                      page (SCOREBOARD.md on the `scoreboard` branch); the board-agent job also updates it
+#                      whenever an agent run ends
 #   agent-unit-tests   offline tests of the bridge + agent code, on every push to usecase/ and agent/ branches
 #   connectivity-check / aws-credential-vendor-test   one-off diagnostics; run them from "Run pipeline"
 #                      with DIAGNOSE=1
@@ -32,6 +35,7 @@ workflow:
     - if: $CI_PIPELINE_SOURCE == "schedule"
     - if: $CI_PIPELINE_SOURCE == "web"
     - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH =~ /^(usecase|agent)\//
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH   # merges -> scoreboard
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
 
 board-agent:
@@ -47,6 +51,16 @@ board-agent:
     - pip install -q "boto3>=1.40"
     - python3 ci/board_poll.py
   timeout: 100m
+
+scoreboard:
+  image: public.ecr.aws/docker/library/python:3.12-bookworm   # has git; no AWS needed
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_PIPELINE_SOURCE == "web" && $SCOREBOARD == "1"
+  resource_group: board-agent        # never at the same time as a poll (both push the scoreboard branch)
+  script:
+    - python3 ci/board_poll.py --refresh-scoreboard
+  timeout: 10m
 
 agent-unit-tests:
   image: public.ecr.aws/docker/library/python:3.12-bookworm

@@ -79,7 +79,9 @@ def claude_env(proxy_key: str) -> Dict[str, str]:
 
 
 def claude_settings() -> Dict:
-    return {"model": MODEL, "availableModels": [MODEL], "fallbackModel": []}
+    # Only keys the CLI validates as written: an invalid value makes it exit 1 at startup. There is no
+    # fallback model to switch off (that is a --fallback-model flag we never pass), and IAM allows Ergo only.
+    return {"model": MODEL, "availableModels": [MODEL]}
 
 
 class ErgoProxy:

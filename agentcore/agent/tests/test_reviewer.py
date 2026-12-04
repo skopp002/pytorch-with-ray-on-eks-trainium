@@ -5,6 +5,7 @@ import os
 import pytest
 
 import claude_runner
+import guard
 import reviewer
 import worker
 from claude_runner import RunResult
@@ -77,3 +78,34 @@ def test_iam_keeps_the_models_apart():
     coder, rev = models(load("runtime-policy.json")), models(load("reviewer-policy.json"))
     assert coder and all("ergo" in r for r in coder) and not any("anthropic" in r for r in coder)
     assert rev and all("claude-opus-5-5" in r for r in rev) and not any("ergo" in r for r in rev)
+
+
+def test_reviewer_has_no_write_tools_only_the_coder_does():
+    review = claude_runner.ClaudeRunner("/tmp", None, may_write=lambda p: False, bedrock_model=reviewer.MODEL)
+    allowed, denied = review.tools()
+    assert not set(allowed) & set(guard.WRITE_TOOLS) and set(guard.WRITE_TOOLS) <= set(denied)
+    assert "Bash" in allowed and "Read" in allowed                 # it can still read and re-run the tests
+
+    class Proxy:
+        key = "k"
+    allowed, _ = claude_runner.ClaudeRunner("/tmp", Proxy(), may_write=lambda p: True).tools()
+    assert set(guard.WRITE_TOOLS) <= set(allowed)
+
+
+@pytest.mark.parametrize("raw,scores,score", [
+    ({"correctness": 5, "tests": 4, "scope_safety": 5, "code_quality": 4, "docs": 3}, None, 84),
+    ({"correctness": 9, "tests": 0, "scope_safety": "5", "code_quality": 4, "docs": 2}, {"correctness": 5, "tests": 1,
+     "scope_safety": 5, "code_quality": 4, "docs": 2}, 68),           # clamped to 1-5
+    ({"correctness": 5}, {"correctness": 5}, None),                  # incomplete: no overall
+    (None, {}, None),
+])
+def test_quality_score_is_computed_by_the_harness(raw, scores, score):
+    got = reviewer.parse_scores(raw)
+    assert got["score"] == score and got["scores"] == (scores if scores is not None else raw)
+
+
+def test_verdict_carries_the_scores():
+    five = dict.fromkeys(reviewer.DIMENSIONS, 4)
+    v = reviewer.parse_verdict("BEGIN_REVIEW " + json.dumps({"decision": "approve", "summary": "s", "findings": [],
+                                                             "scores": five}) + " END_REVIEW")
+    assert v["score"] == 80 and v["scores"] == five
