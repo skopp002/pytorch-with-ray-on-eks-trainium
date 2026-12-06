@@ -553,3 +553,12 @@ def test_result_not_written_yet_is_waited_for_even_as_access_denied(monkeypatch)
         ClientError({"Error": {"Code": "InvalidBucketName"}}, "GetObject"))
     with pytest.raises(ClientError):
         aws.wait_result("k", 1)
+
+
+def test_mr_flags_code_written_by_the_test_fallback():
+    issue = {"number": 7}
+    plain = board_poll.mr_body(issue, {"model": "global.amazon.ergo-1.0", "usecase": "x"}, "run")
+    assert "Test fallback" not in plain
+    fell = board_poll.mr_body(issue, {"model": "deepseek.v3.2", "usecase": "x",
+                                      "fallback_reason": "HTTP 400: The provided model identifier is invalid"}, "run")
+    assert "Test fallback" in fell and "`deepseek.v3.2`, not Ergo" in fell

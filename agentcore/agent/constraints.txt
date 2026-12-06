@@ -1,0 +1,9 @@
+# Pins for packages that requirements.txt pulls in indirectly. They float otherwise, and a new release
+# can break the image without any change here.
+# 2026-12-04: opentelemetry 1.46.0 changed get_logger(), so FastAPI's request telemetry raised a
+# TypeError on every request, and the LiteLLM proxy (FastAPI) returned 500 to everything ("Ergo proxy
+# did not become healthy"). These are the versions of the last image that worked.
+# Bump them on purpose: `python ergo_proxy.py --selftest` runs during the image build to catch this.
+opentelemetry-api==1.45.3
+opentelemetry-sdk==1.45.3
+fastapi==0.165.1

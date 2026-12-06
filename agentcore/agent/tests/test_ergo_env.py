@@ -25,3 +25,111 @@ def test_runtime_iam_is_ergo_only():
     pol = json.load(open(os.path.join(os.path.dirname(ergo_proxy.HERE), "iam", "runtime-policy.json")))
     invoke = [s for s in pol["Statement"] if any(a.startswith("bedrock:InvokeModel") for a in s["Action"])]
     assert len(invoke) == 1 and all("ergo-1.0" in r for r in invoke[0]["Resource"])
+
+
+def test_unhealthy_proxy_reports_what_litellm_said(monkeypatch):
+    """A proxy that is up but answers 500 must surface its error, not just "did not become healthy"."""
+    import http.server
+    import threading
+    import ergo_proxy
+
+    class Broken(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(500)
+            self.end_headers()
+            self.wfile.write(b"TypeError: get_logger() takes 1 positional argument")
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), Broken)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    monkeypatch.setattr(ergo_proxy, "BASE_URL", f"http://127.0.0.1:{srv.server_port}")
+    proxy = ergo_proxy.ErgoProxy()
+    proxy.output.extend(["INFO: Uvicorn running", "ERROR: Exception in ASGI application"])
+    assert proxy.healthy() is False
+    assert proxy.last_error.startswith("HTTP 500") and "get_logger" in proxy.last_error
+    why = proxy._why()
+    assert "get_logger" in why and "Exception in ASGI application" in why
+    srv.shutdown()
+
+
+# ---- ERGO_FALLBACK_MODEL: test-only, off by default, used only when Bedrock refuses Ergo ----
+
+def _bedrock(monkeypatch, status, body=b"{}"):
+    """A local stand-in for Bedrock's /openai/v1/responses that answers with ``status``."""
+    import http.server
+    import threading
+
+    class Fake(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(status)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), Fake)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    monkeypatch.setattr(ergo_proxy, "bedrock_base_url", lambda: f"http://127.0.0.1:{srv.server_port}")
+    return srv
+
+
+def test_fallback_is_off_by_default():
+    import os
+    assert not os.environ.get("ERGO_FALLBACK_MODEL") and ergo_proxy.FALLBACK == ""
+    assert ergo_proxy.ErgoProxy().active == ergo_proxy.MODEL
+
+
+def test_only_a_definite_refusal_of_ergo_counts(monkeypatch):
+    refused = _bedrock(monkeypatch, 400, b'{"message":"The provided model identifier is invalid."}')
+    assert "model identifier is invalid" in ergo_proxy.ergo_rejected("k", timeout=5)
+    refused.shutdown()
+    for status in (200, 429, 500, 503):       # works, or a transient error: keep Ergo
+        srv = _bedrock(monkeypatch, status)
+        assert ergo_proxy.ergo_rejected("k", timeout=5) == "", status
+        srv.shutdown()
+
+
+def _start_with(monkeypatch, tmp_path, fallback, reason):
+    import os
+    import subprocess
+
+    class P:
+        pid, stdout = 1, iter(())
+
+        def poll(self):
+            return None
+    monkeypatch.setattr(ergo_proxy, "STATE", str(tmp_path))
+    monkeypatch.setattr(ergo_proxy, "FALLBACK", fallback)
+    monkeypatch.setattr(ergo_proxy, "ergo_rejected", lambda token: reason)
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: P())
+    proxy = ergo_proxy.ErgoProxy()
+    proxy.settings_path = os.path.join(str(tmp_path), "claude-settings.json")
+    proxy._start(token="k")
+    return proxy, open(os.path.join(str(tmp_path), "litellm.yaml")).read()
+
+
+def test_fallback_serves_only_when_ergo_is_refused(monkeypatch, tmp_path):
+    proxy, cfg = _start_with(monkeypatch, tmp_path, "deepseek.v3.2", "")           # Ergo answers
+    assert proxy.active == ergo_proxy.MODEL and "openai/global.amazon.ergo-1.0" in cfg
+    proxy, cfg = _start_with(monkeypatch, tmp_path, "deepseek.v3.2", "HTTP 400: invalid")
+    assert proxy.active == "deepseek.v3.2" and proxy.fallback_reason == "HTTP 400: invalid"
+    assert "openai/deepseek.v3.2" in cfg and f"model_name: {ergo_proxy.MODEL}" in cfg
+    assert ergo_proxy.limits(proxy.active)["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "8192"
+    proxy, cfg = _start_with(monkeypatch, tmp_path, "", "HTTP 400: invalid")       # off: never switches
+    assert proxy.active == ergo_proxy.MODEL
+
+
+def test_the_model_that_really_wrote_the_code_is_recorded(monkeypatch):
+    import agent
+
+    class Fell:
+        active, fallback_reason = "deepseek.v3.2", "HTTP 400: invalid"
+    monkeypatch.setattr(agent, "_proxy", Fell())
+    out = agent.note_model({"model": "global.amazon.ergo-1.0"})
+    assert out["model"] == "deepseek.v3.2" and out["fallback_reason"]
+    Fell.fallback_reason = ""
+    assert agent.note_model({"model": "global.amazon.ergo-1.0"})["model"] == "global.amazon.ergo-1.0"

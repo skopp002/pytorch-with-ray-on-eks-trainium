@@ -469,7 +469,11 @@ def mr_body(issue: Dict, result: Dict, run_url: str) -> str:
     new = " New use case: scaffolded `usecase.yaml`, `AGENT.md`, `requirements.txt`, `README.md`." \
         if result.get("new_usecase") else ""
     commits = "".join(f"\n1. {c}" for c in result.get("commits") or [])
+    fallback = (f"> ⚠️ **Test fallback:** Bedrock refused Amazon Ergo 1.0 ({result['fallback_reason'][:200]}), so this code "
+                f"was written by `{result.get('model')}`, not Ergo. Set `ERGO_FALLBACK_MODEL` off once Ergo access is "
+                "granted.\n\n") if result.get("fallback_reason") else ""
     return (f"Resolves #{issue['number']} (board agent: Claude Code on Amazon Ergo 1.0, AgentCore Runtime).{new}\n\n"
+            + fallback
             + (f"### Commits (one per sub-task agent)\n{commits}\n\n" if commits else "") +
             f"### Agent summary\n{result.get('summary') or '(none)'}\n\n"
             f"### Verify (re-run by the harness after the session)\n| command | result | time |\n|---|---|---|\n{rows or '| (none) | | |'}\n{tails}"

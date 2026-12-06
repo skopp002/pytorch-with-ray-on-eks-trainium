@@ -2,7 +2,7 @@
 # Deploy the board agent's AWS side (idempotent; safe to re-run after a code change).
 #
 #   ./agentcore/deploy.sh --account 146666888814 [--region us-west-2] [--bridge-role gitlab-ci-agent-bridge]
-#                         [--github-repo owner/name] [--plan] [--skip-build]
+#                         [--github-repo owner/name] [--plan] [--skip-build] [--fallback-model <id>|off]
 #
 # Creates or updates, all named "$NAME" (board-agent):
 #   S3   $NAME-jobs-<account>-<region>   job hand-off (agent-jobs/*, expires after 14 days) + build/ source zip
@@ -17,11 +17,15 @@
 # Needs: aws CLI v2, python3, zip, and credentials for --account (e.g. `aws sso login`).
 # --plan prints what it would do and changes nothing. --skip-build reuses the image already in ECR
 # (e.g. to finish a run whose build succeeded but whose shell lost its connection).
+# --fallback-model (TEST ONLY, default off; or env ERGO_FALLBACK_MODEL): a Bedrock model, e.g. deepseek.v3.2, that
+# the coder uses only when Bedrock refuses Ergo. Adds inline policy $NAME-runtime-fallback for that one model;
+# deploying with it off (the default) removes that policy and the setting again.
 set -euo pipefail
 
 ACCOUNT="" REGION="us-west-2" BRIDGE_ROLE="gitlab-ci-agent-bridge" GITHUB_REPO="" PLAN=0 SKIP_BUILD=0
 NAME="board-agent" RUNTIME_NAME="board_agent" REVIEWER_NAME="board_reviewer"
 REVIEW_MODEL="global.anthropic.claude-opus-5-5"
+FALLBACK_MODEL="${ERGO_FALLBACK_MODEL:-}"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --account) ACCOUNT="$2"; shift 2;;
@@ -30,9 +34,12 @@ while [[ $# -gt 0 ]]; do
     --github-repo) GITHUB_REPO="$2"; shift 2;;
     --plan) PLAN=1; shift;;
     --skip-build) SKIP_BUILD=1; shift;;
+    --fallback-model) FALLBACK_MODEL="$2"; shift 2;;
     *) echo "unknown argument $1" >&2; exit 2;;
   esac
 done
+[[ "$FALLBACK_MODEL" =~ ^(0|off|false|no|none)$ ]] && FALLBACK_MODEL=""
+[[ -z "$FALLBACK_MODEL" || "$FALLBACK_MODEL" =~ ^[a-z0-9.:-]+$ ]] || { echo "bad --fallback-model $FALLBACK_MODEL" >&2; exit 2; }
 [[ "$ACCOUNT" =~ ^[0-9]{12}$ ]] || { echo "usage: $0 --account <12-digit id> [--region r] [--plan]" >&2; exit 2; }
 
 HERE="$(cd "$(dirname "$0")" && pwd)"; ROOT="$(cd "$HERE/.." && pwd)"
@@ -86,6 +93,19 @@ echo "== 3. IAM roles $NAME-runtime (Ergo only), $NAME-reviewer (Opus only), $NA
 ensure_role "$NAME-runtime" runtime-trust.json "$NAME-runtime" runtime-policy.json          # coder: Ergo only
 ensure_role "$NAME-reviewer" runtime-trust.json "$NAME-reviewer" reviewer-policy.json       # reviewer: Opus only
 ensure_role "$NAME-codebuild" codebuild-trust.json "$NAME-codebuild" codebuild-policy.json
+if [[ -n "$FALLBACK_MODEL" ]]; then
+  echo "   TEST FALLBACK ON: the coder may also invoke $FALLBACK_MODEL (used only if Bedrock refuses Ergo)"
+  cat > "$TMP/fallback.json" <<JSON
+{"Version": "2012-10-17", "Statement": [{"Sid": "TestFallbackModel", "Effect": "Allow",
+  "Action": ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"],
+  "Resource": ["arn:aws:bedrock:$REGION::foundation-model/$FALLBACK_MODEL"]}]}
+JSON
+  do_ aws iam put-role-policy --role-name "$NAME-runtime" --policy-name "$NAME-runtime-fallback" \
+    --policy-document "file://$TMP/fallback.json"
+elif aws iam get-role-policy --role-name "$NAME-runtime" --policy-name "$NAME-runtime-fallback" >/dev/null 2>&1; then
+  echo "   test fallback off: removing $NAME-runtime-fallback"
+  do_ aws iam delete-role-policy --role-name "$NAME-runtime" --policy-name "$NAME-runtime-fallback"
+fi
 RUNTIME_ROLE_ARN="arn:aws:iam::$ACCOUNT:role/$NAME-runtime"
 [[ $PLAN == 1 ]] || sleep 10   # IAM propagation before CodeBuild/AgentCore assume the new roles
 
@@ -157,7 +177,7 @@ ensure_runtime() {  # ensure_runtime <name> <role-arn> <env-json> <description>;
   echo "arn:aws:bedrock-agentcore:$REGION:$ACCOUNT:runtime/${id:-<id after create>}"
 }
 RUNTIME_ARN=$(ensure_runtime "$RUNTIME_NAME" "$RUNTIME_ROLE_ARN" \
-  "{\"AGENT_ROLE\":\"coder\",\"JOBS_BUCKET\":\"$BUCKET\",\"ERGO_REGION\":\"$REGION\",\"ERGO_MODEL_ID\":\"global.amazon.ergo-1.0\",\"LOG_LEVEL\":\"INFO\"}" \
+  "{\"AGENT_ROLE\":\"coder\",\"JOBS_BUCKET\":\"$BUCKET\",\"ERGO_REGION\":\"$REGION\",\"ERGO_MODEL_ID\":\"global.amazon.ergo-1.0\",\"ERGO_FALLBACK_MODEL\":\"$FALLBACK_MODEL\",\"LOG_LEVEL\":\"INFO\"}" \
   "Board agent coder: Claude Code on Amazon Ergo 1.0 writes the code")
 REVIEWER_ARN=$(ensure_runtime "$REVIEWER_NAME" "arn:aws:iam::$ACCOUNT:role/$NAME-reviewer" \
   "{\"AGENT_ROLE\":\"reviewer\",\"JOBS_BUCKET\":\"$BUCKET\",\"REVIEW_MODEL_ID\":\"$REVIEW_MODEL\",\"AWS_REGION\":\"$REGION\",\"LOG_LEVEL\":\"INFO\"}" \

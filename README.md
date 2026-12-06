@@ -13,7 +13,7 @@ enforce it). **How Ergo is doing:** [the scoreboard](#built-by-the-ergo-agent-th
 
 > **Disclaimer.** The first use case, [`pytorch-with-ray-on-eks-trainium`](usecases/pytorch-with-ray-on-eks-trainium/),
 > was built with **Claude Opus 5.5** (in Claude Code), **not** by the Ergo agent. That includes its notebooks,
-> scripts, tests and docs. It is the starting point that the Ergo agent extends. Work done by the Ergo agent
+> scripts, tests and docs. This use case pre-dates the release of Amazon Ergo 1.0. Work done by the Ergo agent
 > arrives as merge requests from `agent/<issue>-<short use case>` branches (e.g. `agent/42-cloudfront`) and is listed on
 > [the scoreboard](#built-by-the-ergo-agent-the-scoreboard).
 
@@ -37,6 +37,17 @@ all of the run's sub-task agents, later `/fix` requests and review fixes commit 
 | Path | Claude Code (Claude Agent SDK) → LiteLLM proxy on 127.0.0.1 → Bedrock's OpenAI-compatible **Responses API**, as in the [Ergo sample](https://github.com/aws-samples/amazon-ai-samples/tree/main/Ergo) |
 | Auth | short-term Bedrock API keys, signed locally from the runtime role and renewed every 30 minutes. No long-term key exists |
 | Proof that it's Ergo only | the runtime role may invoke **only** the Ergo inference profiles ([`agentcore/iam/runtime-policy.json`](agentcore/iam/runtime-policy.json)). Every Claude Code model slot points at Ergo, with no fallback model, and `agentcore/agent/tests/test_ergo_env.py` checks both |
+
+> **`FALLBACK` setting: `ERGO_FALLBACK_MODEL` (test only, off by default).** While Ergo access is pending, you
+> can exercise the whole flow with another Bedrock model:
+> `./agentcore/deploy.sh --account <id> --fallback-model deepseek.v3.2` (or `ERGO_FALLBACK_MODEL=deepseek.v3.2`).
+> The coder still tries Ergo first: once per container, a one-line request checks whether Bedrock accepts Ergo,
+> and only a definite refusal (HTTP 400/403/404, e.g. "The provided model identifier is invalid") switches LiteLLM
+> to the fallback. Throttling or network errors never do. The deploy adds an inline policy
+> (`board-agent-runtime-fallback`) that allows only that one model. The MR then carries a **Test fallback**
+> warning, and the scoreboard's model list names the model that really wrote the code. DeepSeek V3.2 has a 164K
+> context window and 8K output, so those caps apply while it serves. To turn the fallback off, redeploy without
+> the flag (or with `--fallback-model off`); that removes the policy and the setting.
 
 ## The board agent
 
