@@ -72,12 +72,22 @@ def run_job(payload: Dict[str, Any]) -> Dict[str, Any]:
         return reviewer.run(job, fetch=fetch, put=put,
                             make_runner=lambda cwd, may_write, env: claude_runner.ClaudeRunner(
                                 cwd, None, may_write=may_write, extra_env=env, bedrock_model=reviewer.MODEL))
+    import ergo_proxy
+    proxy().use_fallback(ergo_proxy.fallback_for(job.get("fallback_model", "")))   # test-only, off by default
     ergo = lambda cwd, may_write, env: claude_runner.ClaudeRunner(  # noqa: E731
         cwd, proxy(), may_write=may_write, extra_env=env)
     if job.get("mode") == "classify":
         import classify
-        return classify.run(job, fetch=fetch, put=put, make_runner=ergo)
-    return worker.run(job, fetch=fetch, put=put, make_runner=ergo)
+        return note_model(classify.run(job, fetch=fetch, put=put, make_runner=ergo))
+    return note_model(worker.run(job, fetch=fetch, put=put, make_runner=ergo))
+
+
+def note_model(result: Dict[str, Any]) -> Dict[str, Any]:
+    """Record the model that really wrote the code: Ergo, or the test fallback if Bedrock refused Ergo."""
+    if _proxy is not None and isinstance(result, dict) and _proxy.fallback_reason:
+        result["model"] = _proxy.active
+        result["fallback_reason"] = _proxy.fallback_reason
+    return result
 
 
 def stop_session(runtime_arn: Optional[str], session_id: Optional[str]) -> None:

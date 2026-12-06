@@ -1,41 +1,65 @@
 #!/usr/bin/env bash
 # Deploy the board agent's AWS side (idempotent; safe to re-run after a code change).
 #
-#   ./agentcore/deploy.sh --account 146666888814 [--region us-west-2] [--bridge-role gitlab-ci-agent-bridge]
-#                         [--github-repo owner/name] [--plan] [--skip-build]
+#   ./agentcore/deploy.sh --account <12-digit id> [--region us-west-2] [--plan] [--skip-build]
+#                         [--gitlab-project <group>/<project>] [--bridge-role gitlab-ci-agent-bridge]
+#                         [--github-repo <owner>/<name>] [--fallback-model <id>|off]
+#
+# The step-by-step setup (Bedrock access, GitLab token, variables, board, schedule) is in SETUP.md.
 #
 # Creates or updates, all named "$NAME" (board-agent):
-#   S3   $NAME-jobs-<account>-<region>   job hand-off (agent-jobs/*, expires after 14 days) + build/ source zip
-#   ECR  $NAME                           the runtime image
-#   IAM  $NAME-runtime                   runtime role: Ergo only, its S3 prefix, logs, ECR pull, stop own session
+#   S3   $NAME-jobs-<account>-<region>   job hand-off (agent-jobs/*, expires after 14 days) + build/ (30 days)
+#   ECR  $NAME                           the runtime image (scan on push)
+#   IAM  $NAME-runtime                   coder role: Ergo only, its S3 prefix, logs, ECR pull, stop own session
+#        (+ $NAME-runtime-fallback       only with --fallback-model: that one model)
+#   IAM  $NAME-reviewer                  reviewer role: Claude Opus 5.5 only, same S3/logs/ECR
 #   IAM  $NAME-codebuild                 builds the arm64 image from the S3 source zip (no local docker)
 #   CodeBuild $NAME-image                ARM_CONTAINER, privileged
-#   AgentCore runtime board_agent        PUBLIC network, env JOBS_BUCKET / ERGO_*
-# and adds an inline policy "board-agent-bridge" to the CI role (GitLab credential-vendor role, or the
-# GitHub OIDC role from --github-repo): InvokeAgentRuntime on that one runtime + the agent-jobs/ prefix.
+#   AgentCore runtimes board_agent (coder) and board_reviewer (reviewer), PUBLIC network
+# and adds an inline policy "board-agent-bridge" to the CI role: InvokeAgentRuntime on those two runtimes + the
+# agent-jobs/ prefix. The CI role is the GitLab credential-vendor role (--bridge-role; created from
+# iam/bridge-trust-gitlab.json if --gitlab-project is given and it doesn't exist yet; an existing role's trust is
+# never changed) or the GitHub OIDC role $NAME-github (--github-repo).
+#
+# The image is built from THIS working tree, uncommitted changes included: deploy from a clean checkout.
 #
 # Needs: aws CLI v2, python3, zip, and credentials for --account (e.g. `aws sso login`).
 # --plan prints what it would do and changes nothing. --skip-build reuses the image already in ECR
 # (e.g. to finish a run whose build succeeded but whose shell lost its connection).
+# --fallback-model (TEST ONLY, default off): ALLOWS one Bedrock model, e.g. deepseek.v3.2, as the coder's fallback:
+# inline policy $NAME-runtime-fallback for that one model, and runtime env ERGO_FALLBACK_ALLOWED. It is switched
+# on per run by the CI/CD variable ERGO_FALLBACK_MODEL (same value), and used only if Bedrock refuses Ergo.
+# Deploying without the flag removes the policy and the allowance.
 set -euo pipefail
 
-ACCOUNT="" REGION="us-west-2" BRIDGE_ROLE="gitlab-ci-agent-bridge" GITHUB_REPO="" PLAN=0 SKIP_BUILD=0
+ACCOUNT="" REGION="us-west-2" BRIDGE_ROLE="gitlab-ci-agent-bridge" GITHUB_REPO="" GITLAB_PROJECT_PATH="" PLAN=0 SKIP_BUILD=0
 NAME="board-agent" RUNTIME_NAME="board_agent" REVIEWER_NAME="board_reviewer"
 REVIEW_MODEL="global.anthropic.claude-opus-5-5"
+FALLBACK_MODEL=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --account) ACCOUNT="$2"; shift 2;;
     --region) REGION="$2"; shift 2;;
     --bridge-role) BRIDGE_ROLE="$2"; shift 2;;
     --github-repo) GITHUB_REPO="$2"; shift 2;;
+    --gitlab-project) GITLAB_PROJECT_PATH="$2"; shift 2;;
     --plan) PLAN=1; shift;;
     --skip-build) SKIP_BUILD=1; shift;;
+    --fallback-model) FALLBACK_MODEL="$2"; shift 2;;
     *) echo "unknown argument $1" >&2; exit 2;;
   esac
 done
+[[ "$FALLBACK_MODEL" =~ ^(0|off|false|no|none)$ ]] && FALLBACK_MODEL=""
+[[ -z "$FALLBACK_MODEL" || "$FALLBACK_MODEL" =~ ^[a-z0-9.:-]+$ ]] || { echo "bad --fallback-model $FALLBACK_MODEL" >&2; exit 2; }
 [[ "$ACCOUNT" =~ ^[0-9]{12}$ ]] || { echo "usage: $0 --account <12-digit id> [--region r] [--plan]" >&2; exit 2; }
 
 HERE="$(cd "$(dirname "$0")" && pwd)"; ROOT="$(cd "$HERE/.." && pwd)"
+[[ -z "$GITLAB_PROJECT_PATH" || "$GITLAB_PROJECT_PATH" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || {
+  echo "--gitlab-project must be <group>/<project>" >&2; exit 2; }
+GITLAB_GROUP="${GITLAB_PROJECT_PATH%%/*}" GITLAB_PROJECT="${GITLAB_PROJECT_PATH#*/}"
+if [[ $SKIP_BUILD == 0 ]] && [[ -n "$(git -C "$ROOT" status --porcelain -- agentcore usecases 2>/dev/null)" ]]; then
+  echo "!! agentcore/ or usecases/ has uncommitted changes; the image will include them." >&2
+fi
 BUCKET="$NAME-jobs-$ACCOUNT-$REGION"
 ECR_REPO="$NAME"
 export AWS_REGION="$REGION" AWS_DEFAULT_REGION="$REGION" AWS_PAGER=""
@@ -50,7 +74,7 @@ text = open(sys.argv[1]).read()
 print(re.sub(r"\{\{([A-Z_]+)\}\}", lambda m: os.environ[m.group(1)], text))
 PY
 }
-export ACCOUNT REGION BUCKET ECR_REPO NAME RUNTIME_NAME REVIEWER_NAME GITHUB_REPO
+export ACCOUNT REGION BUCKET ECR_REPO NAME RUNTIME_NAME REVIEWER_NAME GITHUB_REPO GITLAB_GROUP GITLAB_PROJECT
 do_() { if [[ $PLAN == 1 ]]; then echo "   [plan] $*" >&2; else "$@"; fi; }
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
 
@@ -86,6 +110,20 @@ echo "== 3. IAM roles $NAME-runtime (Ergo only), $NAME-reviewer (Opus only), $NA
 ensure_role "$NAME-runtime" runtime-trust.json "$NAME-runtime" runtime-policy.json          # coder: Ergo only
 ensure_role "$NAME-reviewer" runtime-trust.json "$NAME-reviewer" reviewer-policy.json       # reviewer: Opus only
 ensure_role "$NAME-codebuild" codebuild-trust.json "$NAME-codebuild" codebuild-policy.json
+if [[ -n "$FALLBACK_MODEL" ]]; then
+  echo "   TEST FALLBACK ALLOWED: the coder may invoke $FALLBACK_MODEL if Bedrock refuses Ergo and the CI/CD variable"
+  echo "   ERGO_FALLBACK_MODEL=$FALLBACK_MODEL is set"
+  cat > "$TMP/fallback.json" <<JSON
+{"Version": "2012-10-17", "Statement": [{"Sid": "TestFallbackModel", "Effect": "Allow",
+  "Action": ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"],
+  "Resource": ["arn:aws:bedrock:$REGION::foundation-model/$FALLBACK_MODEL"]}]}
+JSON
+  do_ aws iam put-role-policy --role-name "$NAME-runtime" --policy-name "$NAME-runtime-fallback" \
+    --policy-document "file://$TMP/fallback.json"
+elif aws iam get-role-policy --role-name "$NAME-runtime" --policy-name "$NAME-runtime-fallback" >/dev/null 2>&1; then
+  echo "   test fallback off: removing $NAME-runtime-fallback"
+  do_ aws iam delete-role-policy --role-name "$NAME-runtime" --policy-name "$NAME-runtime-fallback"
+fi
 RUNTIME_ROLE_ARN="arn:aws:iam::$ACCOUNT:role/$NAME-runtime"
 [[ $PLAN == 1 ]] || sleep 10   # IAM propagation before CodeBuild/AgentCore assume the new roles
 
@@ -157,7 +195,7 @@ ensure_runtime() {  # ensure_runtime <name> <role-arn> <env-json> <description>;
   echo "arn:aws:bedrock-agentcore:$REGION:$ACCOUNT:runtime/${id:-<id after create>}"
 }
 RUNTIME_ARN=$(ensure_runtime "$RUNTIME_NAME" "$RUNTIME_ROLE_ARN" \
-  "{\"AGENT_ROLE\":\"coder\",\"JOBS_BUCKET\":\"$BUCKET\",\"ERGO_REGION\":\"$REGION\",\"ERGO_MODEL_ID\":\"global.amazon.ergo-1.0\",\"LOG_LEVEL\":\"INFO\"}" \
+  "{\"AGENT_ROLE\":\"coder\",\"JOBS_BUCKET\":\"$BUCKET\",\"ERGO_REGION\":\"$REGION\",\"ERGO_MODEL_ID\":\"global.amazon.ergo-1.0\",\"ERGO_FALLBACK_ALLOWED\":\"$FALLBACK_MODEL\",\"LOG_LEVEL\":\"INFO\"}" \
   "Board agent coder: Claude Code on Amazon Ergo 1.0 writes the code")
 REVIEWER_ARN=$(ensure_runtime "$REVIEWER_NAME" "arn:aws:iam::$ACCOUNT:role/$NAME-reviewer" \
   "{\"AGENT_ROLE\":\"reviewer\",\"JOBS_BUCKET\":\"$BUCKET\",\"REVIEW_MODEL_ID\":\"$REVIEW_MODEL\",\"AWS_REGION\":\"$REGION\",\"LOG_LEVEL\":\"INFO\"}" \
@@ -176,18 +214,23 @@ if [[ -n "$GITHUB_REPO" ]]; then
   ensure_role "$BRIDGE_ROLE" bridge-trust-github.json board-agent-bridge bridge-policy.json
 elif aws iam get-role --role-name "$BRIDGE_ROLE" >/dev/null 2>&1; then
   do_ aws iam put-role-policy --role-name "$BRIDGE_ROLE" --policy-name board-agent-bridge --policy-document "file://$TMP/bridge.json"
+elif [[ -n "$GITLAB_PROJECT_PATH" ]]; then
+  echo "   creating $BRIDGE_ROLE: trusted by the GitLab runners for $GITLAB_PROJECT_PATH only"
+  ensure_role "$BRIDGE_ROLE" bridge-trust-gitlab.json board-agent-bridge bridge-policy.json
 else
-  echo "   role $BRIDGE_ROLE not found: create it first (see agentcore/README.md, 'GitLab credential vendor')" >&2
+  echo "!! role $BRIDGE_ROLE not found: re-run with --gitlab-project <group>/<project> (SETUP.md, step 3)" >&2
 fi
 
 cat <<EOF
 
-== Done. Set these CI/CD variables (not secret; leave "Protect variable" unticked):
-   AGENT_RUNTIME_ARN    = $RUNTIME_ARN
-   REVIEWER_RUNTIME_ARN = $REVIEWER_ARN
-   AUTO_MERGE           = 1   (optional; default 1 = merge what Opus approved with every check green, 0 = off)
-   AGENT_JOBS_BUCKET = $BUCKET
-   AGENT_BASE_BRANCH = <branch the agent starts from, e.g. main>
-   GitLab: also GITLAB_AGENT_TOKEN (masked) and a pipeline schedule; see agentcore/README.md
+== Done. Set these CI/CD variables (SETUP.md, step 5). Tick "Protect variable" on all of them: the bridge runs
+   only from the protected default branch, and pipelines on other branches then get none of them.
+   AWS_CREDS_TARGET_ROLE = arn:aws:iam::$ACCOUNT:role/$BRIDGE_ROLE      (GitLab only)
+   AGENT_RUNTIME_ARN     = $RUNTIME_ARN
+   REVIEWER_RUNTIME_ARN  = $REVIEWER_ARN
+   AGENT_JOBS_BUCKET     = $BUCKET
+   GITLAB_AGENT_TOKEN    = <project access token>   (Protected + Masked: the only secret)
+   optional: AUTO_MERGE (default 1), REVIEW_ROUNDS (2), AGENT_BASE_BRANCH, AGENT_FIX_USERS
 EOF
+[[ -z "$FALLBACK_MODEL" ]] || echo "   test only: ERGO_FALLBACK_MODEL = $FALLBACK_MODEL turns the allowed fallback on (empty = Ergo only)"
 [[ -z "$GITHUB_REPO" ]] || echo "   GitHub: repo variables of the same names + AWS_ROLE_ARN=arn:aws:iam::$ACCOUNT:role/$BRIDGE_ROLE"

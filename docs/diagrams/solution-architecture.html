@@ -1,0 +1,155 @@
+<!doctype html>
+<!--
+  How the solution is DEPLOYED and CONFIGURED: what agentcore/deploy.sh creates, which CI/CD variables tie GitLab
+  to AWS, and the calls one scheduled run makes. Ground truth: agentcore/deploy.sh, agentcore/iam/*.json,
+  .gitlab-ci.yml, ci/board_poll.py. The setup steps are SETUP.md. How the solution is used is solution-usage.html.
+
+  View:    python3 -m http.server -d docs/diagrams 8765   then open http://localhost:8765/solution-architecture.html
+  PNG:     docs/diagrams/render_diagrams.sh               (headless Chrome -> solution-architecture.png)
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Ergo board agent: solution architecture</title>
+<link rel="stylesheet" href="diagram.css">
+<style>
+  #legend { grid-template-columns:1.25fr 1fr; }
+  #title h1 .amber { color:#f59e0b; } #title h1 .purple { color:#c084fc; }
+  .vars { width:470px; } .vars td:nth-child(2) { white-space:nowrap; } .vars .more { margin-top:6px; font-size:10px; color:var(--muted); }
+  .vars .more b { color:#cbd5e1; font-weight:600; } .vars code { color:#fde68a; font-size:9.5px; }
+</style>
+<script type="importmap">
+  { "imports": { "three": "./vendor/three/three.module.js", "three/addons/": "./vendor/three/addons/" } }
+</script>
+</head>
+<body>
+<div id="bg"></div>
+<div id="labels"></div>
+<div id="title">
+  <h1>Solution architecture: <span class="amber">deploy.sh</span> once, then <span class="purple">GitLab CI</span> every 10 minutes</h1>
+  <p>One AWS account in us-west-2 (account ID not shown). Every AWS resource here is created by agentcore/deploy.sh; every arrow is a call made today.</p>
+</div>
+<div id="legend">
+  <div>
+    <h4>What the colours mean</h4>
+    <div class="k">
+      <i style="background:#f59e0b"></i><span><b>Amber, lettered: deploy.sh</b>, run by a person from a clean checkout: build the image, create or update the runtimes and IAM. Again after every change to <code>agentcore/</code>.</span>
+      <i style="background:#c084fc"></i><span><b>Purple, numbered: one scheduled run.</b> The CI job gets AWS credentials for the bridge role only, and only on the protected default branch.</span>
+      <i style="background:#84cc16"></i><span><b>Green: the S3 hand-off.</b> The runtimes read and write only <code>agent-jobs/&lt;job&gt;/</code>; no Git token ever reaches AWS.</span>
+      <i style="background:#3b82f6"></i><span><b>Blue: the coder's model.</b> IAM allows Ergo only. <b>Dashed: the test fallback</b>, off by default, used only if Bedrock refuses Ergo.</span>
+      <i style="background:#e08a6b"></i><span><b>Orange: the reviewer's model.</b> IAM allows Claude Opus 5.5 only.</span>
+      <i style="background:#fb7185"></i><span><b>Rose: what you do, and where.</b> Run deploy.sh; create a <b>project</b> access token (not a personal one) and the schedule; add the CI/CD variables. Each card names the GitLab page.</span>
+    </div>
+  </div>
+  <div>
+    <h4>Set it up (SETUP.md)</h4>
+    <ol>
+      <li>Bedrock model access (AWS console): Ergo 1.0, Claude Opus 5.5</li><li><code>deploy.sh --plan</code>, then deploy</li>
+      <li>project access token (api, write_repository)</li><li>CI/CD variables, all Protected</li>
+      <li>Plan → Issue boards: a list for the label <b>In Progress</b></li><li>schedule <code>*/10</code>, <code>BOARD_AGENT=1</code></li>
+      <li>first run: <code>DIAGNOSE=1</code>, then an issue</li>
+    </ol>
+  </div>
+  <div class="notes">
+    <span><b>Least privilege:</b> CI role → 2 runtimes + agent-jobs/* · coder role → Ergo · reviewer role → Opus 5.5.</span>
+    <span><b>Logs:</b> both runtimes → CloudWatch <code>/aws/bedrock-agentcore/runtimes/</code>.</span>
+    <span><b>Only secret:</b> GITLAB_AGENT_TOKEN, Protected + Masked, never sent to AWS.</span>
+  </div>
+</div>
+
+<script type="module">
+import { G, img, glyph, loadIcons, draw } from './diagram.js';
+const { CLAUDE_SVG } = await loadIcons(['s3.png', 'bedrock.png', 'iam.png', 'agentcore.png', 'ecr.png', 'codebuild.png',
+  'cloudwatch.png', 'gitlab.svg', 'ergo-wordmark.png', 'claude.svg']);
+
+const AMBER = '#f59e0b', PURPLE = '#c084fc', GREEN = '#84cc16', BLUE = '#3b82f6', ORANGE = '#e08a6b',
+      GREY = '#94a3b8', ROSE = '#fb7185';
+const v = (name, flags, note) => `<tr><td>${name}</td><td>${flags.map(f => ({ p: '<span class="f p">Protected</span>',
+  m: '<span class="f m">Masked</span>', d: '<span class="f d">from deploy.sh</span>' })[f]).join('')}</td><td>${note}</td></tr>`;
+const letter = (ch, colour) => ({ html: `<b style="font-size:17px;color:${colour}">${ch}</b>`, cls: '' });
+
+// ---------- components (x right, z toward the viewer) ----------
+const N = {
+  you:    { x: -28.6, z: 0.6, t: 'You (maintainer)', s: 'sets up once · writes issues later', ico: glyph('person'), a: ROSE },
+
+  sched:  { x: -21.6, z: -8.6, t: 'Pipeline schedule', s: 'Build → Pipeline schedules · */10 · BOARD_AGENT = 1', ico: glyph('clock'), a: '#fc6d26' },
+  token:  { x: -14.2, z: -8.6, t: 'Project access token', s: 'Settings → Access tokens · api + write_repository · Developer (Maintainer to auto-merge)', ico: glyph('key'), a: '#fc6d26' },
+  job:    { x: -21.6, z: -2.6, t: 'board-agent job', s: 'ci/board_poll.py · the bridge', ico: glyph('term'), a: PURPLE },
+  vendor: { x: -14.2, z: -2.6, t: 'Credential vendor', s: "runner's pre_clone step", ico: glyph('vend'), a: PURPLE },
+  vars:   { x: -19.6, z: 6.0, hx: 4.3, hz: 4.3, cls: 'vars', a: '#fc6d26', html: `
+    <div class="hd"><div class="ico">${G.key}</div><div><h3>CI/CD variables</h3><p>Settings → CI/CD → Variables · tick <b>Protected</b> on every one</p></div></div>
+    <table>
+      ${v('GITLAB_AGENT_TOKEN', ['p', 'm'], 'the access token · the only secret')}
+      ${v('AWS_CREDS_TARGET_ROLE', ['p', 'd'], 'CI role ARN')}
+      ${v('AGENT_RUNTIME_ARN', ['p', 'd'], 'coder runtime')}
+      ${v('REVIEWER_RUNTIME_ARN', ['p', 'd'], 'reviewer runtime')}
+      ${v('AGENT_JOBS_BUCKET', ['p', 'd'], 'hand-off bucket')}
+      ${v('AUTO_MERGE', ['p'], 'optional · default 1')}
+      ${v('ERGO_FALLBACK_MODEL', ['p'], 'optional · test only · empty = off')}
+      ${v('REVIEW_ROUNDS · AGENT_BASE_BRANCH · AGENT_FIX_USERS', [], 'optional')}
+    </table>
+    <div class="more"><b>Schedule variable</b> (Build → Pipeline schedules): <code>BOARD_AGENT=1</code></div>
+    <div class="more"><b>One-off "Run pipeline" variables:</b> <code>ISSUE_NUMBER</code> · <code>DIAGNOSE=1</code> · <code>SCOREBOARD=1</code></div>` },
+
+  op:     { x: -11.0, z: 13.4, t: 'agentcore/deploy.sh', s: 'aws sso login · --account · --gitlab-project', ico: glyph('laptop'), a: AMBER },
+
+  bridge: { x: -6.2, z: -2.6, t: 'gitlab-ci-agent-bridge', s: 'IAM role · 2 runtimes + agent-jobs/*', ico: img('icons/iam.png'), a: PURPLE },
+  s3:     { x: 1.4, z: -2.6, t: 'Job hand-off bucket', s: 'S3 · agent-jobs/ 14 d · build/ 30 d', ico: img('icons/s3.png'), a: GREEN },
+  cb:     { x: -0.6, z: 13.4, t: 'CodeBuild', s: 'board-agent-image · arm64', ico: img('icons/codebuild.png'), a: AMBER },
+  ecr:    { x: 7.0, z: 13.4, t: 'ECR board-agent', s: 'one image, both runtimes', ico: img('icons/ecr.png'), a: AMBER },
+
+  coder:  { x: 6.2, z: -7.2, t: 'board_agent · coder', s: 'role board-agent-runtime', ico: img('icons/agentcore.png'), a: BLUE },
+  review: { x: 6.2, z: 4.0, t: 'board_reviewer · reviewer', s: 'role board-agent-reviewer', ico: img('icons/agentcore.png'), a: ORANGE },
+  logs:   { x: 13.0, z: -1.6, t: 'CloudWatch Logs', s: 'runtime logs', ico: img('icons/cloudwatch.png'), a: GREY },
+
+  ergo:   { x: 19.8, z: -8.6, t: '', s: 'v1.0 · the only coding model', logo: true, ico: img('icons/ergo-wordmark.png', 'wide light'), a: BLUE },
+  ds:     { x: 19.8, z: -4.4, t: 'DeepSeek V3.2', s: 'test fallback · off by default', ico: letter('D', '#93c5fd'), a: '#60a5fa' },
+  opus:   { x: 19.8, z: 4.0, t: 'Claude Opus 5.5', s: 'reviews and scores only', ico: { html: CLAUDE_SVG, cls: '' }, a: ORANGE },
+};
+
+// ---------- zones: [members, label html, colour, [pad x, pad z], level, extra] ----------
+const gitlabMark = '<img src="icons/gitlab.svg" style="filter:invert(56%) sepia(76%) saturate(2400%) hue-rotate(345deg) brightness(101%)">';
+const Z = [
+  [['sched', 'token', 'job', 'vars', 'vendor'], `${gitlabMark} GitLab project`, '#fc6d26', [2.4, 2.4], 0],
+  [['job', 'vendor'], 'Shared runner', PURPLE, [1.85, 1.6], 1],
+  [['op'], 'Your laptop', AMBER, [1.85, 1.7], 0],
+  [['bridge', 's3', 'cb', 'ecr', 'coder', 'review', 'logs', 'ergo', 'ds', 'opus'], 'AWS account · us-west-2', '#ff9900', [2.4, 2.6], 0],
+  [['coder', 'review'], '<img src="icons/agentcore.png"> AgentCore Runtime', '#a78bfa', [1.95, 1.9], 1, 'big'],
+  [['ergo', 'ds', 'opus'], '<img src="icons/bedrock.png"> Amazon Bedrock', '#2dd4bf', [1.95, 2.5], 1, 'big'],
+];
+
+// ---------- connections: [order, from, to, label, colour, bend, opts] ----------
+const E = [
+  // a person (rose, person badge)
+  ['H', 'you', 'op',     'run deploy.sh',                   ROSE, 0.55],
+  ['H', 'you', 'token',  'create the token',                ROSE, -0.25],
+  ['H', 'you', 'sched',  'create the schedule',             ROSE, -0.1],
+  ['H', 'token', 'vars', 'save it as GITLAB_AGENT_TOKEN',   ROSE, -0.45],
+  ['H', 'op', 'vars',    'copy the printed values',         ROSE, -0.15],
+  // deploy.sh (lettered)
+  ['A', 'op', 's3',     'upload build/source.zip',          AMBER, 0.35],
+  ['B', 'op', 'cb',     'start-build',                      AMBER, 0.0],
+  ['C', 'cb', 'ecr',    'push image',                       AMBER, 0.0],
+  ['D', 'op', 'review', 'create / update both runtimes',    AMBER, 0.25],
+  ['E', 'op', 'bridge', 'IAM roles + inline policies',      AMBER, -0.3],
+  // one scheduled run (numbered)
+  [1,  'sched',  'job',    'every 10 min',                  PURPLE, 0.0],
+  [2,  'vars',   'job',    'protected variables',           PURPLE, 0.0],
+  [3,  'job',    'vendor', 'target role',                   PURPLE, 0.0],
+  [4,  'vendor', 'bridge', 'AssumeRole',                    PURPLE, 0.0],
+  [5,  'bridge', 's3',     'jobs',                          GREEN, 0.0],
+  [6,  'bridge', 'coder',  'InvokeAgentRuntime',            PURPLE, -1.2],
+  [7,  'bridge', 'review', 'InvokeAgentRuntime',            PURPLE, 0.9],
+  [8,  'coder',  's3',     'commits',                       GREEN, 0.35],
+  [9,  'review', 's3',     'verdict + score',               GREEN, -0.35],
+  [10, 'coder',  'ergo',   'Ergo only (IAM)',               BLUE, 0.0],
+  ['T', 'coder', 'ds',     'only if Bedrock refuses Ergo',  BLUE, 0.0, { dash: true }],
+  [11, 'review', 'opus',   'Opus 5.5 only (IAM)',           ORANGE, 0.0],
+  ['L', 'coder',  'logs',  'logs',                          GREY, 0.0],
+  ['L', 'review', 'logs',  'logs',                          GREY, 0.0],
+];
+
+draw({ N, Z, E, HW: 29.0, CX: -3.6, lookZ: 4.2, human: ROSE });
+</script>
+</body>
+</html>

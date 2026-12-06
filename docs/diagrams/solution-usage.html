@@ -1,0 +1,129 @@
+<!doctype html>
+<!--
+  How the solution is USED: one issue from the board to a merged MR. Amazon Ergo 1.0 writes, Claude Opus 5.5
+  reviews. Ground truth: ci/board_poll.py, agentcore/agent/{worker,reviewer,ergo_proxy}.py, agentcore/iam/*.json.
+  How it is deployed and configured is solution-architecture.html.
+
+  View:    python3 -m http.server -d docs/diagrams 8765   then open http://localhost:8765/solution-usage.html
+  PNG:     docs/diagrams/render_diagrams.sh               (headless Chrome -> solution-usage.png)
+  Engine:  diagram.js + diagram.css (shared). three.js is local only (vendor/three, see icons/SOURCE.md).
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Ergo board agent: how it is used</title>
+<link rel="stylesheet" href="diagram.css">
+<script type="importmap">
+  { "imports": { "three": "./vendor/three/three.module.js", "three/addons/": "./vendor/three/addons/" } }
+</script>
+</head>
+<body>
+<div id="bg"></div>
+<div id="labels"></div>
+<div id="title">
+  <h1>Issue to merged code: <span class="ergo">Amazon Ergo 1.0</span> writes, <span class="claude">Claude Opus 5.5</span> reviews</h1>
+  <p>Every connection is a call the code makes today. Ergo writes all code; Claude never edits the merge request.</p>
+</div>
+<div id="legend">
+  <div>
+    <h4>What the colours mean</h4>
+    <div class="k">
+      <i style="background:#c084fc"></i><span><b>Purple: the CI bridge acting.</b> Only the bridge holds the Git token, so every
+        Git action (poll, push, open, merge, record) and every agent start goes through it.</span>
+      <i style="background:#84cc16"></i><span><b>Green: data through the S3 hand-off.</b> The agents never touch Git: they read
+        their job from, and write commits or a verdict to, one S3 prefix.</span>
+      <i style="background:#3b82f6"></i><span><b>Blue: the coding model path</b> to Amazon Ergo 1.0 (via the LiteLLM translator).</span>
+      <i style="background:#e08a6b"></i><span><b>Orange: the review model path</b> to Claude Opus 5.5 (read-only, scores only).</span>
+      <i style="background:#fb7185"></i><span><b>Rose: a person acting.</b> Step 1 is a person writing the issue. The person badge marks the optional human steps:
+        <code>/fix</code> on the MR, resolve merge conflicts, merge by hand when auto-merge is off or the review rounds run out.</span>
+    </div>
+  </div>
+  <div>
+    <h4>Order of one issue</h4>
+    <ol>
+      <li><b>a person</b> writes the issue, drags it to In Progress</li><li>bridge picks up the issue</li><li>snapshot + job to S3</li><li>starts the coder</li>
+      <li>Claude Code → LiteLLM</li><li>LiteLLM → Ergo writes the code</li><li>commits back to S3</li>
+      <li>bridge pushes, opens the MR</li><li>starts the reviewer</li><li>reviewer → Claude Opus 5.5</li>
+      <li>verdict + score back to S3</li><li>bridge merges if every gate passes</li><li>run recorded on the scoreboard</li>
+    </ol>
+  </div>
+  <div class="notes">
+    <span><b>Changes requested:</b> steps 3–11 repeat as an Ergo fix on the same branch and MR.</span>
+    <span><b>IAM:</b> coder role → Ergo only · reviewer role → Opus 5.5 only.</span>
+    <span><b>Merge gate:</b> Opus approval, both test runs green, no conflict, exact reviewed commit. Conflicts go to a human.</span>
+  </div>
+</div>
+<script type="module">
+import { G, img, glyph, loadIcons, draw } from './diagram.js';
+const { CLAUDE_SVG } = await loadIcons(['s3.png', 'bedrock.png', 'claude.svg', 'gitlab.svg', 'github.svg',
+                                        'ergo-wordmark.png', 'claude-code-wordmark.png']);
+
+// ---------- components (x right, z toward the viewer) ----------
+const ROW = { code: -5.4, mid: 0, review: 5.4 };
+const N = {
+  people: { x: -20.6, z: ROW.mid,  t: 'People', s: 'issue authors and maintainers', ico: glyph('person'), a: '#fb7185' },
+  board:  { x: -13.0, z: ROW.code - 0.6, t: 'Issue board', a: '#94a3b8', hx: 1.9, hz: 1.2, cls: 'kb', html: `
+    <div class="hd"><div class="ico">${G.board}</div><div><h3>Issue board</h3><p>drag an issue to In Progress</p></div></div>
+    <div class="cols">
+      <div class="col"><div class="ch">Open <em>1</em></div><div class="ghost"></div></div>
+      <div class="col on"><div class="ch"><span class="pill">In Progress</span></div>
+        <div class="issue"><b>Add a CloudFront sample app</b>
+          <div class="tags"><span class="t run">Agent Running</span><span class="t uc">usecase:cloudfront-sample-app</span></div>
+          <div class="num">#42</div></div></div>
+      <div class="col"><div class="ch">Closed</div></div>
+    </div>` },
+  mr:     { x: -13.0, z: ROW.mid,    t: 'Merge / pull request', s: 'one per issue: agent/&lt;n&gt;-&lt;use case&gt;', ico: glyph('merge'), a: '#94a3b8' },
+  score:  { x: -13.0, z: ROW.review + 0.5, t: 'Scoreboard', a: '#facc15', hx: 1.85, hz: 1.35, html: `
+    <div class="hd"><div class="ico">${G.trophy}</div><div><h3>Scoreboard</h3>
+      <p>SCOREBOARD.md on the scoreboard branch · refreshed on every merge</p></div></div>
+    <table><tr><th>Issue</th><th>Outcome</th><th>Opus score<br>first → final</th><th>Rounds</th><th>Findings</th></tr>
+      ${'<tr><td><span class="sk" style="width:22px"></span></td><td><span class="sk" style="width:44px"></span></td><td><span class="sk" style="width:52px"></span></td><td><span class="sk" style="width:16px"></span></td><td><span class="sk" style="width:36px"></span></td></tr>'.repeat(3)}
+    </table>
+    <div class="dims"><span>correctness</span><span>tests</span><span>scope &amp; safety</span><span>code quality</span><span>docs</span></div>
+    <div class="foot">Opus scores each 1–5 · the harness turns them into 0–100</div>` },
+  bridge: { x: -7.0,  z: ROW.mid,    t: 'CI bridge',            s: 'ci/board_poll.py · holds the Git token', ico: glyph('term'), a: '#c084fc' },
+  jobs:   { x: -1.7,  z: ROW.mid,    t: 'Job hand-off',         s: 'Amazon S3 · one job prefix', ico: img('icons/s3.png'), a: '#84cc16' },
+  coder:  { x: 2.9,   z: ROW.code,   t: 'Claude Code',          s: 'harness: plan, guarded tools, tests', ico: img('icons/claude-code-wordmark.png', 'wide dark'), a: '#e08a6b' },
+  proxy:  { x: 8.9,   z: ROW.code,   t: 'LiteLLM',              s: 'translator on 127.0.0.1', ico: glyph('proxy'), a: '#60a5fa' },
+  review: { x: 2.9,   z: ROW.review, t: 'Claude Code · read-only', s: 'no write tools · verdict + score', ico: img('icons/claude-code-wordmark.png', 'wide dark'), a: '#e08a6b' },
+  ergo:   { x: 14.2,  z: ROW.code,   t: '', s: 'v1.0 · writes every line of code', logo: true,
+            ico: img('icons/ergo-wordmark.png', 'wide light'), a: '#3b82f6' },
+  opus:   { x: 14.2,  z: ROW.review, t: 'Claude Opus 5.5',      s: 'reviews and scores only', ico: { html: CLAUDE_SVG, cls: '' }, a: '#e08a6b' },
+};
+
+// ---------- zones: [members, label html, colour, pad, y-level] ----------
+const forgeMarks = '<img src="icons/gitlab.svg" style="filter:invert(56%) sepia(76%) saturate(2400%) hue-rotate(345deg) brightness(101%)"> <img src="icons/github.svg" style="filter:invert(1)">';
+const Z = [
+  [['board', 'mr', 'score'], `${forgeMarks} Your Git forge <span class="sub">GitLab or GitHub</span>`, '#94a3b8', [2.3, 2.5], 0],
+  [['bridge'], 'CI runner <span class="sub">GitLab CI · GitHub Actions</span>', '#c084fc', [1.9, 1.35], 0],
+  [['coder', 'proxy', 'review'], 'Any agentic deployment environment', '#a78bfa', [2.45, 2.35], 0],
+  [['coder', 'proxy'], 'Coder agent container', '#e08a6b', [1.9, 1.55], 1],
+  [['review'], 'Reviewer agent container', '#e08a6b', [1.9, 1.55], 1],
+  [['ergo', 'opus'], '<img src="icons/bedrock.png"> Amazon Bedrock', '#2dd4bf', [1.9, 1.75], 0, 'big'],
+];
+
+// ---------- connections: [from, to, label, colour, bend, label offset t] ----------
+// [order, from, to, label, colour, bend] — order follows ci/board_poll.py run_issue / review_loop / record
+const E = [
+  [1,  'people', 'board',  'write the issue, drag to In Progress', '#fb7185', 0.25],
+  [2,  'board',  'bridge', 'issue picked up',      '#c084fc', 0.0],
+  [3,  'bridge', 'jobs',   'snapshot + job',       '#84cc16', 0.0],
+  [4,  'bridge', 'coder',  'start coder',          '#c084fc', -1.2],
+  [5,  'coder',  'proxy',  'Messages API',         '#3b82f6', 0.0],
+  [6,  'proxy',  'ergo',   'Responses API',        '#3b82f6', 0.0],
+  [7,  'coder',  'jobs',   'commits',              '#84cc16', 0.5],
+  [8,  'bridge', 'mr',     'push + open MR',       '#c084fc', 1.0],
+  [9,  'bridge', 'review', 'start reviewer: diff', '#c084fc', 1.2],
+  [10, 'review', 'opus',   'review on Bedrock',    '#e08a6b', 0.0],
+  [11, 'review', 'jobs',   'verdict + score',      '#84cc16', -0.5],
+  [12, 'bridge', 'mr',     'merge (gate passed)',  '#c084fc', -1.0],
+  [13, 'bridge', 'score',  'record run',           '#c084fc', 0.0],
+  // Optional human steps, whenever needed: a person badge instead of a step number.
+  ['H', 'people', 'mr',    '/fix &lt;what to change&gt;',              '#fb7185', -0.45],
+  ['H', 'people', 'mr',    'resolve a conflict · merge by hand',      '#fb7185', 0.45],
+];
+
+draw({ N, Z, E, HW: 20.4, CX: -3.2 });
+</script>
+</body>
+</html>

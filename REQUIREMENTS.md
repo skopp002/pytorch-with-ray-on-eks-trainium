@@ -8,6 +8,7 @@ should also break a test. When a rule changes, update this file in the same comm
 | # | Requirement | Enforced by |
 |---|---|---|
 | R1.1 | **All code is written by Amazon Ergo 1.0** (`global.amazon.ergo-1.0`). The sample exists to test Ergo; don't switch to another coding model. | coder runtime IAM allows only the Ergo inference profiles (`agentcore/iam/runtime-policy.json`); every Claude Code model slot points at Ergo with no fallback (`ergo_proxy.claude_settings`, `tests/test_ergo_env.py`) |
+| R1.1a | **Test-only exception, off by default:** the CI/CD variable `ERGO_FALLBACK_MODEL` (e.g. `deepseek.v3.2`) lets the coder use another Bedrock model **only when Bedrock refuses Ergo** (HTTP 400/403/404), to test the end-to-end flow while Ergo access is pending. The runtime honours only the one model `deploy.sh --fallback-model` allowed (and granted in IAM). The model that really wrote the code is recorded on the result, the MR (a warning) and the scoreboard. | `board_poll.dispatch`, `ergo_proxy.fallback_for`, `ergo_proxy.ergo_rejected`, `agent.note_model`, `board_poll.mr_body`, `deploy.sh --fallback-model`, `tests/test_ergo_env.py`, `ci/tests/test_board_poll.py` |
 | R1.2 | **Claude models never change code in a PR.** Claude Opus 5.5 only reviews and scores the PR's quality. | the reviewer session gets no write tools (`claude_runner.ClaudeRunner.tools`, `tests/test_reviewer.py`); its result holds only a verdict, and the bridge never applies anything from the reviewer runtime; requested changes go back to Ergo |
 | R1.3 | Reviewer: **Claude Opus 5.5** in its own runtime, whose IAM role can invoke only Opus 5.5. | `agentcore/iam/reviewer-policy.json`, `tests/test_reviewer.py::test_iam_keeps_the_models_apart` |
 | R1.4 | Opus gives each PR a quality score: five 1–5 scores (correctness, tests, scope and safety, code quality, docs), and an overall 0–100 that the harness computes. It's shown on the PR and on the scoreboard. | `reviewer.parse_scores`, `board_poll.review_comment`, `ci/scoreboard.py` |
@@ -68,6 +69,6 @@ should also break a test. When a rule changes, update this file in the same comm
 
 | # | Requirement | Enforced by |
 |---|---|---|
-| R8.1 | `docs/misc/` is never committed. | `.gitignore` |
+| R8.1 | From `docs/`, only `docs/diagrams/` is committed (the solution diagram, its renderer and icons). `docs/misc/` and the vendored three.js (`docs/diagrams/vendor/`) stay local. | `.gitignore` |
 | R8.2 | Local planning notes stay out of git. | `.git/info/exclude` |
 | R8.3 | The first use case (`pytorch-with-ray-on-eks-trainium`) was built with Claude Opus 5.5, not by the Ergo agent. The README says so. | `README.md` disclaimer |

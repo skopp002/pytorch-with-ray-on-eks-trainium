@@ -75,6 +75,7 @@ class ClaudeRunner:
     def run(self, prompt: str, *, system_append: str, max_turns: int = 60) -> RunResult:
         if self.proxy is not None:
             self.proxy.ensure()
+            self.env.update(ergo_proxy.limits(self.proxy.active))   # smaller caps if the test fallback serves
         return asyncio.run(self._run(prompt, system_append, max_turns))
 
     async def _run(self, prompt: str, system_append: str, max_turns: int) -> RunResult:

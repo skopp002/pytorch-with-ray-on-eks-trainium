@@ -8,12 +8,17 @@ What can you build with **Amazon Ergo 1.0**? This repo answers by building thing
    **Claude Opus 5.5** reviews it read-only, and merges it when it approves and every check passes.
 2. **Use cases**: self-contained, runnable solutions that the agent extends issue by issue.
 
+![How the solution is used: from an issue to a merged MR](docs/diagrams/solution-usage.png)
+
+*How it's used: one issue from the board to a merged MR, in order. How it's deployed and configured is
+[below](#the-board-agent); the steps are in [SETUP.md](SETUP.md).*
+
 **Rules this repo is built to:** [REQUIREMENTS.md](REQUIREMENTS.md) (each rule with the code and test that
 enforce it). **How Ergo is doing:** [the scoreboard](#built-by-the-ergo-agent-the-scoreboard).
 
 > **Disclaimer.** The first use case, [`pytorch-with-ray-on-eks-trainium`](usecases/pytorch-with-ray-on-eks-trainium/),
 > was built with **Claude Opus 5.5** (in Claude Code), **not** by the Ergo agent. That includes its notebooks,
-> scripts, tests and docs. It is the starting point that the Ergo agent extends. Work done by the Ergo agent
+> scripts, tests and docs. This use case pre-dates the release of Amazon Ergo 1.0. Work done by the Ergo agent
 > arrives as merge requests from `agent/<issue>-<short use case>` branches (e.g. `agent/42-cloudfront`) and is listed on
 > [the scoreboard](#built-by-the-ergo-agent-the-scoreboard).
 
@@ -38,16 +43,31 @@ all of the run's sub-task agents, later `/fix` requests and review fixes commit 
 | Auth | short-term Bedrock API keys, signed locally from the runtime role and renewed every 30 minutes. No long-term key exists |
 | Proof that it's Ergo only | the runtime role may invoke **only** the Ergo inference profiles ([`agentcore/iam/runtime-policy.json`](agentcore/iam/runtime-policy.json)). Every Claude Code model slot points at Ergo, with no fallback model, and `agentcore/agent/tests/test_ergo_env.py` checks both |
 
+> **`FALLBACK` setting: `ERGO_FALLBACK_MODEL` (test only, off by default).** While Ergo access is pending, you
+> can exercise the whole flow with another Bedrock model. It takes two switches:
+>
+> 1. **Allow it once (deploy):** `./agentcore/deploy.sh --account <id> --fallback-model deepseek.v3.2`. This adds
+>    an inline policy (`board-agent-runtime-fallback`) that allows only that one model, and tells the coder
+>    runtime it may use it.
+> 2. **Turn it on (CI/CD variable):** set `ERGO_FALLBACK_MODEL` = `deepseek.v3.2` as a GitLab CI/CD variable (or
+>    a schedule or "Run pipeline" variable), or as a GitHub repository variable. Empty, the default, means Ergo
+>    only. A value the deploy didn't allow is ignored.
+>
+> Even when it's on, the coder still tries Ergo first: a one-line request checks whether Bedrock accepts Ergo,
+> and only a definite refusal (HTTP 400/403/404, e.g. "The provided model identifier is invalid") switches LiteLLM
+> to the fallback. Throttling or network errors never do. The reviewer is unaffected. The MR then carries a
+> **Test fallback** warning, and the scoreboard's model list names the model that really wrote the code. DeepSeek
+> V3.2 has a 164K context window and 8K output, so those caps apply while it serves. To turn it off, clear the
+> CI/CD variable; to remove the permission too, redeploy without `--fallback-model`.
+
 ## The board agent
 
-```
-issue → "In Progress" ──▶ CI job (GitLab CI / GitHub Actions) ──S3──▶ runtime "board_agent": Claude Code on Ergo
-                           · use case: label, or Ergo decides            · scaffolds a new use case
-                                                                          · plan → sub-tasks → commits, tests
-MR / PR ◀── push agent/<n>-<short uc> (one per issue) ◀── commits ◀──S3───┘
-   └──▶ runtime "board_reviewer": Claude Opus 5.5, read-only ──▶ approve → merge (AUTO_MERGE, default on)
-                                                               └▶ request changes → Ergo fixes → review again
-```
+![Solution architecture: what deploy.sh creates, what you set and where, and one scheduled run](docs/diagrams/solution-architecture.png)
+
+*How it's deployed and configured: what `agentcore/deploy.sh` creates (amber), what you set and where (rose:
+the project access token, the CI/CD variables, the schedule), and the calls one scheduled run makes (numbered).
+**Set it up:** [SETUP.md](SETUP.md). Both diagrams are rendered from [`docs/diagrams/`](docs/diagrams/) with
+`docs/diagrams/render_diagrams.sh`.*
 
 - **Triggers:** [`.gitlab-ci.yml`](.gitlab-ci.yml) (scheduled pipeline, gitlab.aws.dev Credential Vendor) and
   [`.github/workflows/board-agent.yml`](.github/workflows/board-agent.yml) (Actions + OIDC). Both run the same
@@ -60,7 +80,7 @@ MR / PR ◀── push agent/<n>-<short uc> (one per issue) ◀── commits �
   - the harness re-runs the tests itself and opens a draft if they fail;
   - merges happen only for the exact commit Opus approved, with its own test run green (`AUTO_MERGE=0` turns merging off);
   - merge conflicts are never resolved by the agent: the MR is flagged `Merge Conflict` for a human.
-- **Setup, guardrails and test status:** [`agentcore/README.md`](agentcore/README.md).
+- **Setup:** [SETUP.md](SETUP.md). **Guardrails and test status:** [`agentcore/README.md`](agentcore/README.md).
 
 ## How the work is done
 
@@ -148,6 +168,8 @@ branch (the `scoreboard` CI job), so this link never changes and nobody edits th
 usecases/<name>/          one solution per folder (usecase.yaml + AGENT.md + its code, notebooks, tests)
 agentcore/                the coding agent: runtime code, Dockerfile, IAM policies, deploy.sh
 ci/                       board_poll.py (the CI bridge), connectivity diagnostics, tests
+docs/diagrams/            the two diagrams above (three.js sources, renderer, icons)
+SETUP.md                  step-by-step setup: Bedrock access, deploy.sh, token, CI/CD variables, board, schedule
 .gitlab-ci.yml            GitLab triggers        .github/workflows/   GitHub triggers
 ```
 
@@ -160,6 +182,6 @@ cd usecases/pytorch-with-ray-on-eks-trainium && cat README.md
 # Board-agent offline tests (needs pytest, PyYAML, boto3)
 python -m pytest -q agentcore/agent/tests ci/tests
 
-# Preview the agent's AWS deployment (read-only), then deploy
+# Preview the agent's AWS deployment (read-only), then deploy: the full setup is SETUP.md
 ./agentcore/deploy.sh --account <id> --plan
 ```

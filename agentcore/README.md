@@ -71,25 +71,9 @@ merges or closes, and they don't hold up other issues. A body line `usecase: <na
 | `deploy.sh` | idempotent deploy of both runtimes; `--plan` prints what it would do and changes nothing |
 | `../ci/board_poll.py` | the bridge (GitLab and GitHub providers): routing, branches, MRs, `/fix`, review loop, merge |
 
-## Set up on GitLab (gitlab.aws.dev)
-1. **Deploy** (creates billable resources, small when idle): `./agentcore/deploy.sh --account 146666888814`
-   (`--plan` first for a preview). It prints `AGENT_RUNTIME_ARN`, `REVIEWER_RUNTIME_ARN`, `AGENT_JOBS_BUCKET`.
-2. **CI/CD variables** (Settings → CI/CD → Variables; untick *Protect variable*):
+## Set up
 
-   | Variable | Value |
-   |---|---|
-   | `AGENT_RUNTIME_ARN`, `AGENT_JOBS_BUCKET` | from deploy.sh |
-   | `REVIEWER_RUNTIME_ARN` | from deploy.sh; unset = no review, no merge |
-   | `GITLAB_AGENT_TOKEN` (masked) | project access token, scopes `api` + `write_repository`; role **Developer**, or **Maintainer** for auto-merge into a protected `main` |
-   | `AUTO_MERGE` (optional) | `1` = merge what Opus approved (**default**), `0` = off: Opus comments, a human merges |
-   | `REVIEW_ROUNDS` (optional) | Opus → Ergo fix rounds before a human takes over, default `2` |
-   | `AGENT_BASE_BRANCH`, `AGENT_FIX_USERS` (optional) | base branch; extra users allowed to `/fix` |
-
-   `AUTO_MERGE` can also be set per schedule or per "Run pipeline" (it overrides the default in `.gitlab-ci.yml`).
-3. **Auto-merge permission:** the token's user must be allowed to merge into the target branch. On a
-   protected `main` with "Allowed to merge: Maintainers", give the token the **Maintainer** role (or allow
-   Developers to merge). Otherwise the agent posts "Approved, but auto-merge failed" and a human merges.
-4. **Schedule** (Build → Pipeline schedules): `*/10 * * * *`, variable `BOARD_AGENT=1`.
+Step by step, for GitLab and GitHub, with what you set and where: [../SETUP.md](../SETUP.md).
 
 Labels `Agent Running`, `Agent Review`, `Agent Failed`, `Agent Waiting`, `Merge Conflict` and `usecase:<name>`
 are created as needed.
@@ -98,14 +82,6 @@ are created as needed.
 change>` (or `/agent fix ...`). The next poll runs Ergo on the MR's branch and pushes new commits to the same
 MR (no force-push). Then Opus reviews again. Anyone else's `/fix` gets a reply and is ignored;
 `AGENT_FIX_USERS` allows more people.
-
-## Set up on GitHub (when you copy the repo)
-1. `./agentcore/deploy.sh --account <id> --github-repo <owner>/<repo>` (creates the OIDC role `board-agent-github`).
-2. Repo **variables**: `AWS_ROLE_ARN`, `AWS_REGION`, `AGENT_RUNTIME_ARN`, `AGENT_JOBS_BUCKET`, `REVIEWER_RUNTIME_ARN`,
-   optional `AUTO_MERGE` (default `1`), `REVIEW_ROUNDS`, `AGENT_BASE_BRANCH`, `AGENT_FIX_USERS`. A manual run
-   has an `auto_merge` input (`default`/`1`/`0`) for that run only. Allow Actions to create pull requests.
-   Branch protection that requires reviews blocks the bot's merge, so allow it or merge by hand.
-3. Trigger: the label **In Progress**, or a Projects v2 *Status* column (`GH_PROJECT_TOKEN`, `PROJECT_*`).
 
 ## Guardrails (outermost first)
 1. **IAM.** Coder role: Ergo inference profiles only. Reviewer role: Claude Opus 5.5 only. Both read and
@@ -131,7 +107,7 @@ MR (no force-push). Then Opus reviews again. Anyone else's `/fix` gets a reply a
 | | Status |
 |---|---|
 | Offline unit tests (`python -m pytest agentcore/agent/tests ci/tests`): scope, guard, Ergo-only / Opus-only env, orchestrator plans and multi-commit runs, reviewer verdict rules, **new use case scaffold → build**, venv reuse by requirements hash, Ergo routing, bridge end to end against a real git remote (**branch `agent/<n>-<short use case>` per issue, sub-task commits listed, retry and `/fix` reuse the same MR, second issue of a new use case waits**, routing + label, draft, `/fix` by the issue author only, **merge conflicts handed to a human (no review, no merge, comment once)**, review → Ergo fix → re-review → merge of the reviewed sha, `AUTO_MERGE` on/off) | ✅ 110 passed |
-| `deploy.sh`, coder runtime (account 146666888814, us-west-2) | ✅ image 934 MB, runtime READY, Ergo proxy up |
+| `deploy.sh`, coder runtime (us-west-2) | ✅ image 934 MB, runtime READY, Ergo proxy up |
 | GitLab runner → AWS via the credential vendor | ✅ |
 | **Not run yet** | the reviewer runtime (next deploy creates it), a real issue → MR → review → merge run, the GitHub workflow |
 

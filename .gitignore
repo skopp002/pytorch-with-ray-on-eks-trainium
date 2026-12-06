@@ -1,5 +1,8 @@
-# never commit the source material (comic PDF, docs, drafts)
-docs/misc/
+# docs/: commit only docs/diagrams/ (the solution diagram, its renderer and icons).
+# Everything else stays local: docs/misc/ and the vendored three.js the diagram loads.
+docs/*
+!docs/diagrams/
+docs/diagrams/vendor/
 __pycache__/
 *.pyc
 .DS_Store

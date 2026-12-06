@@ -14,7 +14,10 @@
 # https://docs.hub.amazon.dev/gitlab/user-guide/howto/vending-aws-credentials
 # OIDC to AWS is NOT usable here: AWS can't read gitlab.aws.dev/.well-known/openid-configuration.
 #
-# CI/CD variables (Settings > CI/CD > Variables; untick "Protect variable"):
+# CI/CD variables (Settings > CI/CD > Variables). Full setup: SETUP.md. Tick "Protect variable" on all of them:
+# board-agent and scoreboard run only on the protected default branch, so other branches get no token and no
+# AWS credentials. GITLAB_AGENT_TOKEN is the only secret: Protected + Masked.
+#   AWS_CREDS_TARGET_ROLE                  the CI role deploy.sh prints (credential vendor target role)
 #   AGENT_RUNTIME_ARN, AGENT_JOBS_BUCKET   from agentcore/deploy.sh
 #   AGENT_BASE_BRANCH                      branch the agent starts from (default: the default branch)
 #   GITLAB_AGENT_TOKEN  (masked)           project access token: Developer, api + write_repository
@@ -24,9 +27,13 @@
 #                                          "0" = off, Opus only comments. A project variable, schedule
 #                                          variable or "Run pipeline" variable overrides the default below.
 #   REVIEW_ROUNDS       (optional)         Opus -> Ergo fix rounds before a human takes over (default 2)
+#   ERGO_FALLBACK_MODEL (optional, TEST)   empty (default) = Ergo only. e.g. "deepseek.v3.2": the coder uses that
+#                                          model only if Bedrock refuses Ergo, and only if deploy.sh allowed it
+#                                          (--fallback-model). The MR and scoreboard name the model that ran.
 
 variables:
-  AWS_CREDS_TARGET_ROLE: arn:aws:iam::146666888814:role/gitlab-ci-agent-bridge
+  # AWS_CREDS_TARGET_ROLE is a Protected CI/CD variable, not set here: a value in this file would reach every
+  # branch's pipelines and give them AWS credentials.
   AWS_DEFAULT_REGION: us-west-2
   AWS_REGION: us-west-2
 
@@ -47,6 +54,7 @@ board-agent:
   variables:
     GIT_DEPTH: "0"
     AUTO_MERGE: "1"                  # on; set "0" (CI/CD, schedule or run variable) to turn it off
+    ERGO_FALLBACK_MODEL: ""          # off (Ergo only). TEST ONLY: a CI/CD, schedule or run variable overrides it
   script:
     - pip install -q "boto3>=1.40"
     - python3 ci/board_poll.py
