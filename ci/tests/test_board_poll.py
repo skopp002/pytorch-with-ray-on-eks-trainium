@@ -19,7 +19,8 @@ def origin_git(origin, *args):
 
 
 BRIDGE_VARS = ("AGENT_RUNTIME_ARN", "REVIEWER_RUNTIME_ARN", "AGENT_JOBS_BUCKET", "AUTO_MERGE", "AGENT_FIX_USERS",
-               "AGENT_BASE_BRANCH", "REVIEW_ROUNDS", "ISSUE_NUMBER", "AGENT_MAX_ISSUES", "AGENT_MAX_JOBS", "AGENT_WAIT_MINUTES", "SCOREBOARD")
+               "AGENT_BASE_BRANCH", "REVIEW_ROUNDS", "ISSUE_NUMBER", "AGENT_MAX_ISSUES", "AGENT_MAX_JOBS", "AGENT_WAIT_MINUTES", "SCOREBOARD",
+               "ERGO_FALLBACK_MODEL")
 
 
 @pytest.fixture(autouse=True)
@@ -562,3 +563,20 @@ def test_mr_flags_code_written_by_the_test_fallback():
     fell = board_poll.mr_body(issue, {"model": "deepseek.v3.2", "usecase": "x",
                                       "fallback_reason": "HTTP 400: The provided model identifier is invalid"}, "run")
     assert "Test fallback" in fell and "`deepseek.v3.2`, not Ergo" in fell
+
+
+def test_fallback_ci_variable_reaches_coder_jobs_only(repo, monkeypatch):
+    origin, _ = repo
+    monkeypatch.setenv("REVIEWER_RUNTIME_ARN", "arn:reviewer")
+    monkeypatch.setenv("ERGO_FALLBACK_MODEL", "deepseek.v3.2")
+    aws = FakeAws(patch("a.txt", "one", "two"), patch("t.txt", None, "test"), reviews=[CHANGES, APPROVE])
+    board_poll.run_issue(FakeScm(origin), ISSUE, aws)
+    by_mode = {(j["mode"], j.get("fallback_model")) for j in aws.jobs}
+    assert by_mode == {("issue", "deepseek.v3.2"), ("fix", "deepseek.v3.2"), ("review", None)}
+
+
+def test_fallback_is_off_when_the_ci_variable_is_unset(repo):
+    origin, _ = repo
+    aws = FakeAws(patch("a.txt", "one", "two"))
+    board_poll.run_issue(FakeScm(origin), ISSUE, aws)
+    assert all("fallback_model" not in j for j in aws.jobs)

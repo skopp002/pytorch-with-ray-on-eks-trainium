@@ -14,6 +14,8 @@
 #   Repo variables: AWS_ROLE_ARN, AWS_REGION (us-west-2), AGENT_RUNTIME_ARN, AGENT_JOBS_BUCKET, AGENT_BASE_BRANCH
 #   Review + merge: REVIEWER_RUNTIME_ARN (Opus 5.5 reviewer), AUTO_MERGE ("1" on / "0" off, default on),
 #   REVIEW_ROUNDS (default 2). A manual run's `auto_merge` input overrides AUTO_MERGE for that run.
+#   TEST ONLY: ERGO_FALLBACK_MODEL (empty = off, the default; e.g. deepseek.v3.2), used only if Bedrock refuses
+#   Ergo and deploy.sh --fallback-model allowed that model. The PR and scoreboard name the model that ran.
 #   Optional Projects v2: secret GH_PROJECT_TOKEN (Projects: read), variables PROJECT_OWNER, PROJECT_NUMBER,
 #   PROJECT_OWNER_TYPE (user|organization)
 #   Settings > Actions > General > Workflow permissions: allow GitHub Actions to create pull requests.
@@ -81,6 +83,7 @@ jobs:
           AGENT_FIX_USERS: ${{ vars.AGENT_FIX_USERS }}
           REVIEWER_RUNTIME_ARN: ${{ vars.REVIEWER_RUNTIME_ARN }}
           REVIEW_ROUNDS: ${{ vars.REVIEW_ROUNDS || '2' }}
+          ERGO_FALLBACK_MODEL: ${{ vars.ERGO_FALLBACK_MODEL }}
           AUTO_MERGE: ${{ github.event.inputs.auto_merge != '' && github.event.inputs.auto_merge != 'default' && github.event.inputs.auto_merge || vars.AUTO_MERGE || '1' }}
           # Only for "issues" events: on a PR comment, github.event.issue.number is the PR's number.
           ISSUE_NUMBER: ${{ github.event.inputs.issue_number || (github.event_name == 'issues' && github.event.issue.number) || '' }}

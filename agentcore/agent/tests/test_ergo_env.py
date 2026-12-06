@@ -79,8 +79,38 @@ def _bedrock(monkeypatch, status, body=b"{}"):
 
 def test_fallback_is_off_by_default():
     import os
-    assert not os.environ.get("ERGO_FALLBACK_MODEL") and ergo_proxy.FALLBACK == ""
-    assert ergo_proxy.ErgoProxy().active == ergo_proxy.MODEL
+    assert not os.environ.get("ERGO_FALLBACK_ALLOWED") and ergo_proxy.ALLOWED_FALLBACK == ""
+    proxy = ergo_proxy.ErgoProxy()
+    assert proxy.fallback == "" and proxy.active == ergo_proxy.MODEL
+    assert ergo_proxy.fallback_for("deepseek.v3.2") == ""        # CI asked, but this deploy allowed nothing
+
+
+def test_runtime_honours_only_the_fallback_the_deploy_allowed(monkeypatch):
+    monkeypatch.setattr(ergo_proxy, "ALLOWED_FALLBACK", "deepseek.v3.2")
+    assert ergo_proxy.fallback_for("deepseek.v3.2") == "deepseek.v3.2"
+    for other in ("", "off", "0", "us.anthropic.claude-opus-5-5", "deepseek.r1-v1:0"):
+        assert ergo_proxy.fallback_for(other) == "", other
+
+
+def test_changing_the_fallback_restarts_the_proxy():
+    proxy = ergo_proxy.ErgoProxy()
+
+    class Running:
+        stopped = False
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            Running.stopped = True
+
+        def wait(self, t):
+            return 0
+    proxy.proc = Running()
+    proxy.use_fallback("")                       # unchanged: keep it running
+    assert proxy.proc is not None and not Running.stopped
+    proxy.use_fallback("deepseek.v3.2")          # changed: restart, so the next ensure() probes Ergo again
+    assert proxy.proc is None and Running.stopped and proxy.fallback == "deepseek.v3.2"
 
 
 def test_only_a_definite_refusal_of_ergo_counts(monkeypatch):
@@ -103,10 +133,10 @@ def _start_with(monkeypatch, tmp_path, fallback, reason):
         def poll(self):
             return None
     monkeypatch.setattr(ergo_proxy, "STATE", str(tmp_path))
-    monkeypatch.setattr(ergo_proxy, "FALLBACK", fallback)
     monkeypatch.setattr(ergo_proxy, "ergo_rejected", lambda token: reason)
     monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: P())
     proxy = ergo_proxy.ErgoProxy()
+    proxy.fallback = fallback
     proxy.settings_path = os.path.join(str(tmp_path), "claude-settings.json")
     proxy._start(token="k")
     return proxy, open(os.path.join(str(tmp_path), "litellm.yaml")).read()

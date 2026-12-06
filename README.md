@@ -39,15 +39,21 @@ all of the run's sub-task agents, later `/fix` requests and review fixes commit 
 | Proof that it's Ergo only | the runtime role may invoke **only** the Ergo inference profiles ([`agentcore/iam/runtime-policy.json`](agentcore/iam/runtime-policy.json)). Every Claude Code model slot points at Ergo, with no fallback model, and `agentcore/agent/tests/test_ergo_env.py` checks both |
 
 > **`FALLBACK` setting: `ERGO_FALLBACK_MODEL` (test only, off by default).** While Ergo access is pending, you
-> can exercise the whole flow with another Bedrock model:
-> `./agentcore/deploy.sh --account <id> --fallback-model deepseek.v3.2` (or `ERGO_FALLBACK_MODEL=deepseek.v3.2`).
-> The coder still tries Ergo first: once per container, a one-line request checks whether Bedrock accepts Ergo,
+> can exercise the whole flow with another Bedrock model. It takes two switches:
+>
+> 1. **Allow it once (deploy):** `./agentcore/deploy.sh --account <id> --fallback-model deepseek.v3.2`. This adds
+>    an inline policy (`board-agent-runtime-fallback`) that allows only that one model, and tells the coder
+>    runtime it may use it.
+> 2. **Turn it on (CI/CD variable):** set `ERGO_FALLBACK_MODEL` = `deepseek.v3.2` as a GitLab CI/CD variable (or
+>    a schedule or "Run pipeline" variable), or as a GitHub repository variable. Empty, the default, means Ergo
+>    only. A value the deploy didn't allow is ignored.
+>
+> Even when it's on, the coder still tries Ergo first: a one-line request checks whether Bedrock accepts Ergo,
 > and only a definite refusal (HTTP 400/403/404, e.g. "The provided model identifier is invalid") switches LiteLLM
-> to the fallback. Throttling or network errors never do. The deploy adds an inline policy
-> (`board-agent-runtime-fallback`) that allows only that one model. The MR then carries a **Test fallback**
-> warning, and the scoreboard's model list names the model that really wrote the code. DeepSeek V3.2 has a 164K
-> context window and 8K output, so those caps apply while it serves. To turn the fallback off, redeploy without
-> the flag (or with `--fallback-model off`); that removes the policy and the setting.
+> to the fallback. Throttling or network errors never do. The reviewer is unaffected. The MR then carries a
+> **Test fallback** warning, and the scoreboard's model list names the model that really wrote the code. DeepSeek
+> V3.2 has a 164K context window and 8K output, so those caps apply while it serves. To turn it off, clear the
+> CI/CD variable; to remove the permission too, redeploy without `--fallback-model`.
 
 ## The board agent
 

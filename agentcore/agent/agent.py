@@ -72,6 +72,8 @@ def run_job(payload: Dict[str, Any]) -> Dict[str, Any]:
         return reviewer.run(job, fetch=fetch, put=put,
                             make_runner=lambda cwd, may_write, env: claude_runner.ClaudeRunner(
                                 cwd, None, may_write=may_write, extra_env=env, bedrock_model=reviewer.MODEL))
+    import ergo_proxy
+    proxy().use_fallback(ergo_proxy.fallback_for(job.get("fallback_model", "")))   # test-only, off by default
     ergo = lambda cwd, may_write, env: claude_runner.ClaudeRunner(  # noqa: E731
         cwd, proxy(), may_write=may_write, extra_env=env)
     if job.get("mode") == "classify":

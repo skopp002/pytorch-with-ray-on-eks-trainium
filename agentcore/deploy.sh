@@ -17,15 +17,16 @@
 # Needs: aws CLI v2, python3, zip, and credentials for --account (e.g. `aws sso login`).
 # --plan prints what it would do and changes nothing. --skip-build reuses the image already in ECR
 # (e.g. to finish a run whose build succeeded but whose shell lost its connection).
-# --fallback-model (TEST ONLY, default off; or env ERGO_FALLBACK_MODEL): a Bedrock model, e.g. deepseek.v3.2, that
-# the coder uses only when Bedrock refuses Ergo. Adds inline policy $NAME-runtime-fallback for that one model;
-# deploying with it off (the default) removes that policy and the setting again.
+# --fallback-model (TEST ONLY, default off): ALLOWS one Bedrock model, e.g. deepseek.v3.2, as the coder's fallback:
+# inline policy $NAME-runtime-fallback for that one model, and runtime env ERGO_FALLBACK_ALLOWED. It is switched
+# on per run by the CI/CD variable ERGO_FALLBACK_MODEL (same value), and used only if Bedrock refuses Ergo.
+# Deploying without the flag removes the policy and the allowance.
 set -euo pipefail
 
 ACCOUNT="" REGION="us-west-2" BRIDGE_ROLE="gitlab-ci-agent-bridge" GITHUB_REPO="" PLAN=0 SKIP_BUILD=0
 NAME="board-agent" RUNTIME_NAME="board_agent" REVIEWER_NAME="board_reviewer"
 REVIEW_MODEL="global.anthropic.claude-opus-5-5"
-FALLBACK_MODEL="${ERGO_FALLBACK_MODEL:-}"
+FALLBACK_MODEL=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --account) ACCOUNT="$2"; shift 2;;
@@ -94,7 +95,8 @@ ensure_role "$NAME-runtime" runtime-trust.json "$NAME-runtime" runtime-policy.js
 ensure_role "$NAME-reviewer" runtime-trust.json "$NAME-reviewer" reviewer-policy.json       # reviewer: Opus only
 ensure_role "$NAME-codebuild" codebuild-trust.json "$NAME-codebuild" codebuild-policy.json
 if [[ -n "$FALLBACK_MODEL" ]]; then
-  echo "   TEST FALLBACK ON: the coder may also invoke $FALLBACK_MODEL (used only if Bedrock refuses Ergo)"
+  echo "   TEST FALLBACK ALLOWED: the coder may invoke $FALLBACK_MODEL if Bedrock refuses Ergo and the CI/CD variable"
+  echo "   ERGO_FALLBACK_MODEL=$FALLBACK_MODEL is set"
   cat > "$TMP/fallback.json" <<JSON
 {"Version": "2012-10-17", "Statement": [{"Sid": "TestFallbackModel", "Effect": "Allow",
   "Action": ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"],
@@ -177,7 +179,7 @@ ensure_runtime() {  # ensure_runtime <name> <role-arn> <env-json> <description>;
   echo "arn:aws:bedrock-agentcore:$REGION:$ACCOUNT:runtime/${id:-<id after create>}"
 }
 RUNTIME_ARN=$(ensure_runtime "$RUNTIME_NAME" "$RUNTIME_ROLE_ARN" \
-  "{\"AGENT_ROLE\":\"coder\",\"JOBS_BUCKET\":\"$BUCKET\",\"ERGO_REGION\":\"$REGION\",\"ERGO_MODEL_ID\":\"global.amazon.ergo-1.0\",\"ERGO_FALLBACK_MODEL\":\"$FALLBACK_MODEL\",\"LOG_LEVEL\":\"INFO\"}" \
+  "{\"AGENT_ROLE\":\"coder\",\"JOBS_BUCKET\":\"$BUCKET\",\"ERGO_REGION\":\"$REGION\",\"ERGO_MODEL_ID\":\"global.amazon.ergo-1.0\",\"ERGO_FALLBACK_ALLOWED\":\"$FALLBACK_MODEL\",\"LOG_LEVEL\":\"INFO\"}" \
   "Board agent coder: Claude Code on Amazon Ergo 1.0 writes the code")
 REVIEWER_ARN=$(ensure_runtime "$REVIEWER_NAME" "arn:aws:iam::$ACCOUNT:role/$NAME-reviewer" \
   "{\"AGENT_ROLE\":\"reviewer\",\"JOBS_BUCKET\":\"$BUCKET\",\"REVIEW_MODEL_ID\":\"$REVIEW_MODEL\",\"AWS_REGION\":\"$REGION\",\"LOG_LEVEL\":\"INFO\"}" \

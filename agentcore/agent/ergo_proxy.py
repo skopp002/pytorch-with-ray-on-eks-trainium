@@ -35,12 +35,22 @@ CONTEXT_WINDOW = 1_000_000      # Ergo 1.0's window; Claude Code doesn't know th
 OUTPUT_CAP = 32_000             # per response; the quota reserves the full cap on every request
 STATE = os.environ.get("ERGO_STATE_DIR", "/tmp/ergo")
 
-# TEST-ONLY fallback (off by default): when set, e.g. ``deepseek.v3.2``, and Bedrock rejects Ergo (no access
-# yet), LiteLLM serves this model instead so the end-to-end flow can be exercised. Ergo is always tried
-# first; the model that actually ran is recorded on the result, the MR and the scoreboard.
-FALLBACK = os.environ.get("ERGO_FALLBACK_MODEL", "").strip()
-if FALLBACK.lower() in ("0", "off", "false", "no", "none"):
-    FALLBACK = ""
+# TEST-ONLY fallback, off by default. The CI variable ERGO_FALLBACK_MODEL asks for it per job; the runtime
+# honours it only if it equals ERGO_FALLBACK_ALLOWED, the one model deploy.sh --fallback-model allowed (and
+# granted in IAM). Even then Ergo is tried first, and the fallback serves only if Bedrock refuses Ergo. The
+# model that actually ran is recorded on the result, the MR and the scoreboard.
+ALLOWED_FALLBACK = os.environ.get("ERGO_FALLBACK_ALLOWED", "").strip()
+
+
+def fallback_for(requested: str) -> str:
+    """The fallback model a job may use: what CI asked for, if the deploy allowed exactly that ('' = none)."""
+    requested = (requested or "").strip()
+    if requested.lower() in ("", "0", "off", "false", "no", "none"):
+        return ""
+    if requested != ALLOWED_FALLBACK:
+        logger.warning("Ignoring fallback %r: this runtime allows only %r", requested, ALLOWED_FALLBACK or "none")
+        return ""
+    return requested
 FALLBACK_LIMITS = (160_000, 8_192)   # DeepSeek V3.2 on Bedrock: 164K context, 8K output
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -149,8 +159,19 @@ class ErgoProxy:
         self.settings_path = os.path.join(STATE, "claude-settings.json")
         self.output: deque = deque(maxlen=60)   # last lines LiteLLM printed, for error messages
         self.last_error = ""                    # why the last health probe failed
+        self.fallback = ""                      # the fallback this job may use (fallback_for); '' = Ergo only
         self.active = MODEL                     # the model LiteLLM really serves (fallback only if Ergo refused)
         self.fallback_reason = ""
+
+    def use_fallback(self, model: str) -> None:
+        """Set this job's fallback ('' = off). A change restarts LiteLLM so the next ensure() decides again."""
+        with self._lock:
+            if model != self.fallback:
+                self.fallback = model
+                if self.proc is not None and self.proc.poll() is None:
+                    self.proc.terminate()
+                    self.proc.wait(10)
+                self.proc = None
 
     def _write_files(self) -> None:
         os.makedirs(STATE, mode=0o700, exist_ok=True)
@@ -169,11 +190,11 @@ class ErgoProxy:
             from aws_bedrock_token_generator import provide_token  # local signing, no network
             token = provide_token(region=REGION)
         self.active, self.fallback_reason = MODEL, ""
-        if FALLBACK and probe:
+        if self.fallback and probe:
             reason = ergo_rejected(token)
             if reason:
-                self.active, self.fallback_reason = FALLBACK, reason
-                logger.warning("TEST FALLBACK: Bedrock refused %s (%s); serving %s instead", MODEL, reason, FALLBACK)
+                self.active, self.fallback_reason = self.fallback, reason
+                logger.warning("TEST FALLBACK: Bedrock refused %s (%s); serving %s instead", MODEL, reason, self.fallback)
         self._write_files()
         env = {k: v for k, v in os.environ.items() if k not in BYPASS_VARS}
         env.update({
