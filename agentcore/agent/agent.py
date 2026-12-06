@@ -76,6 +76,7 @@ def run_job(payload: Dict[str, Any]) -> Dict[str, Any]:
     proxy().use_fallback(ergo_proxy.fallback_for(job.get("fallback_model", "")))   # test-only, off by default
     ergo = lambda cwd, may_write, env: claude_runner.ClaudeRunner(  # noqa: E731
         cwd, proxy(), may_write=may_write, extra_env=env)
+    put = noting_model(put)   # result.json is uploaded inside run(): correct its model on the way out
     if job.get("mode") == "classify":
         import classify
         return note_model(classify.run(job, fetch=fetch, put=put, make_runner=ergo))
@@ -88,6 +89,19 @@ def note_model(result: Dict[str, Any]) -> Dict[str, Any]:
         result["model"] = _proxy.active
         result["fallback_reason"] = _proxy.fallback_reason
     return result
+
+
+def noting_model(put: Callable[[str, str], None]) -> Callable[[str, str], None]:
+    """``put`` that applies note_model to result.json before uploading it: the bridge, the MR and the
+    scoreboard read the uploaded file, not run()'s return value."""
+    def put_result(local: str, key: str) -> None:
+        if key == "output/result.json":
+            with open(local) as fh:
+                result = json.load(fh)
+            with open(local, "w") as fh:
+                json.dump(note_model(result), fh, indent=1)
+        put(local, key)
+    return put_result
 
 
 def stop_session(runtime_arn: Optional[str], session_id: Optional[str]) -> None:

@@ -73,8 +73,10 @@ def test_review_cannot_approve_over_failing_verify(tmp_path, monkeypatch):
 def test_iam_keeps_the_models_apart():
     here = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     load = lambda f: json.load(open(os.path.join(here, "iam", f)))  # noqa: E731
+    # every model resource a role may invoke (project/default, which the Responses API also checks, names no model)
     models = lambda pol: [r for st in pol["Statement"] if any(a.startswith("bedrock:InvokeModel") for a in st["Action"])
-                          for r in st["Resource"]]  # noqa: E731
+                          for r in ([st["Resource"]] if isinstance(st["Resource"], str) else st["Resource"])
+                          if ":project/" not in r]  # noqa: E731
     coder, rev = models(load("runtime-policy.json")), models(load("reviewer-policy.json"))
     assert coder and all("ergo" in r for r in coder) and not any("anthropic" in r for r in coder)
     assert rev and all("claude-opus-5-5" in r for r in rev) and not any("ergo" in r for r in rev)

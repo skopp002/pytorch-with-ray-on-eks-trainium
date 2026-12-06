@@ -24,7 +24,12 @@ def test_runtime_iam_is_ergo_only():
     import json, os
     pol = json.load(open(os.path.join(os.path.dirname(ergo_proxy.HERE), "iam", "runtime-policy.json")))
     invoke = [s for s in pol["Statement"] if any(a.startswith("bedrock:InvokeModel") for a in s["Action"])]
-    assert len(invoke) == 1 and all("ergo-1.0" in r for r in invoke[0]["Resource"])
+    resources = [r for s in invoke for r in ([s["Resource"]] if isinstance(s["Resource"], str) else s["Resource"])]
+    models = [r for r in resources if ":project/" not in r]
+    # Every model the coder may invoke is Ergo. The Responses API also authorizes Bedrock's default project
+    # (arn:...:project/default); that grants no model, the model ARN is still checked.
+    assert models and all("ergo-1.0" in r for r in models)
+    assert [r for r in resources if ":project/" in r] == ["arn:aws:bedrock:{{REGION}}:{{ACCOUNT}}:project/default"]
 
 
 def test_unhealthy_proxy_reports_what_litellm_said(monkeypatch):
@@ -163,3 +168,24 @@ def test_the_model_that_really_wrote_the_code_is_recorded(monkeypatch):
     assert out["model"] == "deepseek.v3.2" and out["fallback_reason"]
     Fell.fallback_reason = ""
     assert agent.note_model({"model": "global.amazon.ergo-1.0"})["model"] == "global.amazon.ergo-1.0"
+
+
+def test_the_uploaded_result_names_the_fallback_model(monkeypatch, tmp_path):
+    """The bridge reads output/result.json from S3, which run() uploads before it returns."""
+    import json
+    import agent
+
+    class Fell:
+        active, fallback_reason = "deepseek.v3.2", "HTTP 400: invalid"
+    monkeypatch.setattr(agent, "_proxy", Fell())
+    uploaded = {}
+    put = agent.noting_model(lambda local, key: uploaded.__setitem__(key, open(local).read()))
+    path = tmp_path / "result.json"
+    path.write_text(json.dumps({"status": "error", "model": "global.amazon.ergo-1.0"}))
+    put(str(path), "output/result.json")
+    sent = json.loads(uploaded["output/result.json"])
+    assert sent["model"] == "deepseek.v3.2" and sent["fallback_reason"] == "HTTP 400: invalid"
+    other = tmp_path / "result.patch"
+    other.write_text("diff")
+    put(str(other), "output/result.patch")
+    assert uploaded["output/result.patch"] == "diff"            # other files untouched
