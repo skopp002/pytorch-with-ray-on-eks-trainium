@@ -59,11 +59,14 @@ BYPASS_VARS = ("CLAUDE_CODE_USE_BEDROCK", "AWS_BEARER_TOKEN_BEDROCK", "ANTHROPIC
                "CLAUDE_CODE_USE_VERTEX", "ANTHROPIC_BEDROCK_BASE_URL")
 
 # Claude Code always asks for MODEL; in fallback mode that name is routed to the fallback model.
+# Not openai/: LiteLLM sends Anthropic Messages for openai/ models to the Responses API, which Bedrock serves
+# for Ergo but not for DeepSeek ("does not support the '/openai/v1/responses' API"). bedrock/converse/ works
+# for any Bedrock text model and takes the same short-term API key (sent as a Bearer token; the hook refreshes it).
 FALLBACK_YAML = """model_list:
   - model_name: {model}
     litellm_params:
-      model: openai/{fallback}
-      api_base: os.environ/ERGO_BEDROCK_BASE_URL
+      model: bedrock/converse/{fallback}
+      aws_region_name: os.environ/ERGO_REGION
       api_key: os.environ/ERGO_BEDROCK_TOKEN
 
 litellm_settings:
