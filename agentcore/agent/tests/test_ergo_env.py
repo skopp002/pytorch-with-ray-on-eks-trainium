@@ -20,6 +20,15 @@ def test_litellm_config_targets_bedrock_responses_api():
     assert "ergo_litellm_hooks.proxy_handler_instance" in cfg
 
 
+def test_fallback_config_uses_converse_not_responses_api():
+    """Bedrock serves DeepSeek etc. on Converse, not /openai/v1/responses, where LiteLLM sends openai/ models."""
+    cfg = ergo_proxy.FALLBACK_YAML.format(model=ergo_proxy.MODEL, fallback="deepseek.v3.2")
+    assert f"model_name: {ergo_proxy.MODEL}" in cfg                # Claude Code's model name still resolves
+    assert "model: bedrock/converse/deepseek.v3.2" in cfg and "openai/" not in cfg
+    assert "aws_region_name: os.environ/ERGO_REGION" in cfg and "api_key: os.environ/ERGO_BEDROCK_TOKEN" in cfg
+    assert "ergo_litellm_hooks.proxy_handler_instance" in cfg      # the hook still refreshes the key
+
+
 def test_runtime_iam_is_ergo_only():
     import json, os
     pol = json.load(open(os.path.join(os.path.dirname(ergo_proxy.HERE), "iam", "runtime-policy.json")))
@@ -152,7 +161,7 @@ def test_fallback_serves_only_when_ergo_is_refused(monkeypatch, tmp_path):
     assert proxy.active == ergo_proxy.MODEL and "openai/global.amazon.ergo-1.0" in cfg
     proxy, cfg = _start_with(monkeypatch, tmp_path, "deepseek.v3.2", "HTTP 400: invalid")
     assert proxy.active == "deepseek.v3.2" and proxy.fallback_reason == "HTTP 400: invalid"
-    assert "openai/deepseek.v3.2" in cfg and f"model_name: {ergo_proxy.MODEL}" in cfg
+    assert "bedrock/converse/deepseek.v3.2" in cfg and f"model_name: {ergo_proxy.MODEL}" in cfg
     assert ergo_proxy.limits(proxy.active)["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "8192"
     proxy, cfg = _start_with(monkeypatch, tmp_path, "", "HTTP 400: invalid")       # off: never switches
     assert proxy.active == ergo_proxy.MODEL
