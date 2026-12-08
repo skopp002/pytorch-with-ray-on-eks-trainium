@@ -1,0 +1,12 @@
+name: cloudfront-sample-app
+title: "Static web app + API behind CloudFront"
+scope:
+  shared: ["**"]
+  never: [".state/**", ".venv/**"]
+test_env:
+  python: "3.12"
+  requirements: usecases/cloudfront-sample-app/requirements.txt
+  setup: []
+verify:
+  - {cmd: "python -m pytest -q", cwd: "usecases/cloudfront-sample-app"}
+max_turns: 80
