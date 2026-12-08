@@ -118,9 +118,59 @@ def ensure_venv(repo: str, uc: "usecase.UseCase", log: List[Dict[str, Any]]) -> 
         r = _sh(cmd, repo, timeout=VENV_TIMEOUT, env=env)
         log.append({"cmd": " ".join(cmd[:3] + (["..."] if len(cmd) > 3 else [])), **r})
         if r["rc"]:
-            raise RuntimeError(f"building the test venv from {os.path.relpath(req, repo)} failed:\n{r['tail'][-1500:]}")
+            raise VenvError(os.path.relpath(req, repo), r["tail"])
     open(os.path.join(target, ".ready"), "w").close()
     return target
+
+
+class VenvError(RuntimeError):
+    """pip could not install requirements.txt. ``errors`` holds pip's ERROR: lines, which are what matter
+    ("No matching distribution found for cfn-lint==0.90.4") but come last, after a long list of versions."""
+
+    def __init__(self, req: str, tail: str):
+        lines = [l.strip() for l in tail.splitlines() if l.strip().startswith("ERROR:")]
+        self.req = req
+        self.errors = "\n".join(l if len(l) < 400 else l[:200] + " … " + l[-150:] for l in lines[-5:])
+        # The ERROR: lines first: every reader (job log, issue comment, result.json) truncates the head.
+        super().__init__(f"building the test venv from {req} failed: {self.errors or '(no ERROR: line)'}\n"
+                         f"--- pip output (tail) ---\n{tail[-1500:]}")
+
+
+VENV_REPAIRS = int(os.environ.get("AGENT_VENV_REPAIRS", "2"))
+
+VENV_REPAIR_RULES = """pip could not install this use case's requirements.txt. Fix ONLY that file so it installs:
+- Keep every package the code and its offline tests need; change versions, don't drop packages to dodge errors.
+- Pin only versions that really exist and support Python 3.12. A pin from memory is often wrong: pip's error
+  lists the versions that DO exist, so pick one from that list (usually the newest stable one).
+- If two pins conflict, relax the less important one.
+Finish with one line saying what you changed."""
+
+
+def ensure_venv_repaired(repo: str, uc: "usecase.UseCase", log: List[Dict[str, Any]],
+                         make_runner: Callable[..., Any], repairs: List[Dict[str, Any]]) -> str | None:
+    """ensure_venv, but a requirements.txt pip rejects goes back to the model (up to VENV_REPAIRS times)
+    with pip's error, instead of ending the job. Each fix is its own commit."""
+    req_rel = os.path.relpath(requirements_path(repo, uc), repo)
+    for attempt in range(VENV_REPAIRS + 1):
+        try:
+            return ensure_venv(repo, uc, log)
+        except VenvError as exc:
+            if attempt == VENV_REPAIRS:
+                raise
+            prompt = (f"Installing {req_rel} failed:\n\n{exc.errors or str(exc)[-1500:]}\n\n"
+                      f"Edit only {req_rel}.")
+            session = make_runner(repo, lambda p: p == req_rel, {}).run(
+                prompt, system_append=VENV_REPAIR_RULES, max_turns=10)
+            reverted = revert_outside(repo, lambda p: p == req_rel, "HEAD")
+            changed = bool(_git(repo, "status", "--porcelain", "--", req_rel).strip())
+            repairs.append({"error": exc.errors, "ok": session.ok, "turns": session.turns,
+                            "changed": changed, "reverted": reverted})
+            if not changed:
+                raise   # the model didn't touch the file: retrying the same pins would fail the same way
+            _git(repo, "add", "--", req_rel)
+            _git(repo, *orchestrator.IDENT, "commit", "-q", "-m",
+                 f"Fix {os.path.basename(req_rel)} so pip can install it\n\n{exc.errors[:500]}")
+    return None
 
 
 def prepare_repo(tarball: str, dest: str) -> str:
@@ -173,6 +223,7 @@ files in the use-case folder named below; the code comes in the next session, wh
       - {cmd: "python -m pytest -q", cwd: "usecases/<folder name>"}
     max_turns: 80
 - requirements.txt  every package the code AND its offline tests need, pinned with ==, including pytest.
+  Pin only versions you are sure exist (a guessed pin fails the install); if unsure, use the latest you know.
   Tests mock or emulate the cloud (e.g. moto, CDK assertions): the harness has no AWS credentials.
 - AGENT.md       rules for the coding agents that work here later: layout, how to run the tests offline,
   conventions, and what is human-only (deploying, anything that creates billable resources).
@@ -245,7 +296,7 @@ def run(job: Dict[str, Any], *, fetch: Callable[[str, str], None], put: Callable
     base = os.path.join(WORK, jid)
     os.makedirs(base, exist_ok=True)
     result: Dict[str, Any] = {"job_id": jid, "status": "error", "summary": "", "files": [],
-                              "reverted": [], "verify": [], "setup": [], "denied": [],
+                              "reverted": [], "verify": [], "setup": [], "denied": [], "venv_repairs": [],
                               "model": os.environ.get("ERGO_MODEL_ID", "global.amazon.ergo-1.0")}
     patch_path = os.path.join(base, "result.patch")
     mbox_path = os.path.join(base, "result.mbox")      # the commit series (git format-patch)
@@ -265,7 +316,7 @@ def run(job: Dict[str, Any], *, fetch: Callable[[str, str], None], put: Callable
             result["new_usecase"] = job["new_usecase"] = True
         result.update(usecase=uc.name, param=uc.param, scope=uc.allowed)
         uc_dir = os.path.join(repo, uc.root)
-        env = test_env(uc, ensure_venv(repo, uc, result["setup"]))
+        env = test_env(uc, ensure_venv_repaired(repo, uc, result["setup"], make_runner, result["venv_repairs"]))
         for cmd in uc.setup:
             result["setup"].append({"cmd": cmd, **_sh(cmd, uc_dir, timeout=SETUP_TIMEOUT, env=env)})
 
@@ -297,7 +348,7 @@ def run(job: Dict[str, Any], *, fetch: Callable[[str, str], None], put: Callable
                       session_ok=plan["ok"])
 
         # The session may have changed requirements.txt: verify in a venv that matches the final one.
-        env = test_env(uc, ensure_venv(repo, uc, result["setup"]))
+        env = test_env(uc, ensure_venv_repaired(repo, uc, result["setup"], make_runner, result["venv_repairs"]))
         for v in usecase.verify_commands(uc):
             cwd = os.path.join(repo, v.get("cwd", "."))
             result["verify"].append({"cmd": v["cmd"], "cwd": v.get("cwd", "."),
