@@ -1,0 +1,297 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  CloudFront Sample App - Static website with API backend.
+  Creates S3 bucket, CloudFront distribution, API Gateway HTTP API, and Lambda function.
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: dev
+    Description: Environment name used for resource naming
+    AllowedPattern: ^[a-zA-Z][a-zA-Z0-9-]{1,20}$
+    ConstraintDescription: Must start with a letter and contain only alphanumeric characters and hyphens.
+
+  DomainName:
+    Type: String
+    Default: ''
+    Description: Optional custom domain name for CloudFront distribution (e.g., www.example.com)
+    ConstraintDescription: Must be a valid domain name
+    MaxLength: 255
+
+Conditions:
+  HasCustomDomain: !Not [!Equals [!Ref DomainName, '']]
+
+Resources:
+  # S3 Bucket for Static Website
+  WebsiteBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub cloudfront-sample-app-${AWS::AccountId}-${EnvironmentName}
+      AccessControl: Private
+      WebsiteConfiguration:
+        IndexDocument: index.html
+        ErrorDocument: index.html
+      Tags:
+        - Key: Name
+          Value: !Sub CloudFrontSampleApp-${EnvironmentName}-WebsiteBucket
+        - Key: Environment
+          Value: !Ref EnvironmentName
+        - Key: Project
+          Value: cloudfront-sample-app
+
+  # Origin Access Identity for CloudFront to access S3 bucket
+  CloudFrontOriginAccessIdentity:
+    Type: AWS::CloudFront::CloudFrontOriginAccessIdentity
+    Properties:
+      CloudFrontOriginAccessIdentityConfig:
+        Comment: !Sub Origin Access Identity for CloudFront sample app ${EnvironmentName}
+
+  # Bucket Policy to allow CloudFront OAI to read objects
+  WebsiteBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref WebsiteBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              CanonicalUser: !GetAtt CloudFrontOriginAccessIdentity.S3CanonicalUserId
+            Action: s3:GetObject
+            Resource: !Sub ${WebsiteBucket.Arn}/*
+
+  # API Gateway HTTP API
+  HttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub cloudfront-sample-app-api-${EnvironmentName}
+      ProtocolType: HTTP
+      CorsConfiguration:
+        AllowOrigins:
+          - "*"
+        AllowMethods:
+          - GET
+          - OPTIONS
+        AllowHeaders:
+          - "*"
+        MaxAge: 300
+      Tags:
+        - Key: Name
+          Value: !Sub CloudFrontSampleApp-${EnvironmentName}-API
+        - Key: Environment
+          Value: !Ref EnvironmentName
+        - Key: Project
+          Value: cloudfront-sample-app
+
+  # Lambda Function Execution Role
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub cloudfront-sample-app-lambda-role-${EnvironmentName}
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: LambdaBasicExecution
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: arn:aws:logs:*:*:*
+      Tags:
+        - Key: Name
+          Value: !Sub CloudFrontSampleApp-${EnvironmentName}-LambdaRole
+        - Key: Environment
+          Value: !Ref EnvironmentName
+        - Key: Project
+          Value: cloudfront-sample-app
+
+  # Lambda Function
+  HelloLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub cloudfront-sample-app-hello-${EnvironmentName}
+      Description: Returns hello message for API
+      Runtime: python3.12
+      Handler: app.lambda_handler
+      Code:
+        ZipFile: |
+          import json
+          import datetime
+          import os
+
+          def lambda_handler(event, context):
+              return {
+                  'statusCode': 200,
+                  'headers': {
+                      'Content-Type': 'application/json',
+                      'Access-Control-Allow-Origin': '*'
+                  },
+                  'body': json.dumps({
+                      'message': 'Hello from API',
+                      'region': os.environ.get('AWS_REGION', 'us-east-1'),
+                      'time': datetime.datetime.utcnow().isoformat() + 'Z'
+                  })
+              }
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Environment:
+        Variables:
+          AWS_REGION: !Ref AWS::Region
+      Timeout: 10
+      MemorySize: 128
+      Tags:
+        - Key: Name
+          Value: !Sub CloudFrontSampleApp-${EnvironmentName}-HelloLambda
+        - Key: Environment
+          Value: !Ref EnvironmentName
+        - Key: Project
+          Value: cloudfront-sample-app
+
+  # Lambda Permission for API Gateway
+  LambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref HelloLambda
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*/*
+
+  # API Gateway Integration with Lambda
+  ApiIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref HttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !Sub arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${HelloLambda.Arn}/invocations
+      PayloadFormatVersion: '2.0'
+
+  # API Gateway Route
+  ApiRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: GET /api/hello
+      Target: !Sub integrations/${ApiIntegration}
+
+  # API Gateway Stage
+  ApiStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref HttpApi
+      StageName: $default
+      AutoDeploy: true
+      Tags:
+        - Key: Name
+          Value: !Sub CloudFrontSampleApp-${EnvironmentName}-APIStage
+        - Key: Environment
+          Value: !Ref EnvironmentName
+        - Key: Project
+          Value: cloudfront-sample-app
+
+  # CloudFront Distribution
+  CloudFrontDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Comment: !Sub CloudFront distribution for sample app ${EnvironmentName}
+        Enabled: true
+        Origins:
+          - Id: WebsiteBucket
+            DomainName: !GetAtt WebsiteBucket.RegionalDomainName
+            S3OriginConfig:
+              OriginAccessIdentity: !Sub origin-access-identity/cloudfront/${CloudFrontOriginAccessIdentity}
+          - Id: ApiGateway
+            DomainName: !Sub ${HttpApi}.execute-api.${AWS::Region}.amazonaws.com
+            CustomOriginConfig:
+              HTTPSPort: 443
+              OriginProtocolPolicy: https-only
+              OriginSslProtocols:
+                - TLSv1.2
+        DefaultCacheBehavior:
+          TargetOriginId: WebsiteBucket
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods:
+            - GET
+            - HEAD
+            - OPTIONS
+          CachedMethods:
+            - GET
+            - HEAD
+          ForwardedValues:
+            QueryString: false
+            Cookies:
+              Forward: none
+          MinTTL: 0
+          DefaultTTL: 86400
+          MaxTTL: 31536000
+          Compress: true
+        CacheBehaviors:
+          - PathPattern: /api/*
+            TargetOriginId: ApiGateway
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods:
+              - GET
+              - HEAD
+              - OPTIONS
+            CachedMethods:
+              - GET
+              - HEAD
+            ForwardedValues:
+              QueryString: true
+              Cookies:
+                Forward: none
+            MinTTL: 0
+            DefaultTTL: 30
+            MaxTTL: 300
+            Compress: true
+        Aliases: !If [HasCustomDomain, [!Ref DomainName], !Ref "AWS::NoValue"]
+        DefaultRootObject: index.html
+        PriceClass: PriceClass_100  # Use only North America and Europe
+        HttpVersion: http2
+        IPV6Enabled: true
+        Tags:
+          - Key: Name
+            Value: !Sub CloudFrontSampleApp-${EnvironmentName}-Distribution
+          - Key: Environment
+            Value: !Ref EnvironmentName
+          - Key: Project
+            Value: cloudfront-sample-app
+
+Outputs:
+  WebsiteURL:
+    Description: URL of the static website via CloudFront
+    Value: !Sub https://${CloudFrontDistribution.DomainName}
+    Export:
+      Name: !Sub ${AWS::StackName}-WebsiteURL
+
+  ApiEndpoint:
+    Description: API Gateway HTTP API endpoint
+    Value: !Sub https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com/
+    Export:
+      Name: !Sub ${AWS::StackName}-ApiEndpoint
+
+  S3BucketName:
+    Description: Name of the S3 bucket hosting static website
+    Value: !Ref WebsiteBucket
+    Export:
+      Name: !Sub ${AWS::StackName}-S3BucketName
+
+  LambdaFunctionName:
+    Description: Name of the Lambda function
+    Value: !Ref HelloLambda
+    Export:
+      Name: !Sub ${AWS::StackName}-LambdaFunctionName
+
+  CloudFrontDistributionId:
+    Description: CloudFront distribution ID
+    Value: !Ref CloudFrontDistribution
+    Export:
+      Name: !Sub ${AWS::StackName}-CloudFrontDistributionId
