@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -61,6 +62,8 @@ class Settings:
     enable_gpu: bool = True
     enable_trainium: bool = True
     k8s_version: str = "1.36"
+    spot: bool = False                   # accelerator node groups on Spot (trn2 has no on-demand price in most regions)
+    node_az: str | None = None           # pin the accelerator AZ (e.g. the cheapest Spot AZ); default: first shared AZ
     bucket: str | None = None            # default: comic-ray-<account>-<region>
     groups: dict = field(default_factory=dict)
 
@@ -123,6 +126,7 @@ def preflight(s: Settings) -> dict:
     missing = [t for t in ("aws", "eksctl", "kubectl", "helm") if not shutil.which(t)]
     if missing:
         raise RuntimeError(f"install these first: {missing} (e.g. brew install {' '.join(missing)})")
+    check_eksctl(s)
 
     ident = _boto(s, "sts").get_caller_identity()
     account = ident["Account"]
@@ -144,7 +148,9 @@ def preflight(s: Settings) -> dict:
     if not common:
         raise RuntimeError(f"no single AZ in {s.region} offers all of {accel}: pick another region, "
                            f"or disable one with enable_gpu/enable_trainium=False")
-    node_az = common[0]
+    if s.node_az and s.node_az not in common:
+        raise RuntimeError(f"node_az {s.node_az} does not offer all of {accel}; these do: {common}")
+    node_az = s.node_az or common[0]
     all_azs = sorted({az for azs in offered.values() for az in azs})
     cluster_azs = [node_az] + [az for az in all_azs if az != node_az][:2]
 
@@ -157,22 +163,53 @@ def preflight(s: Settings) -> dict:
     except Exception as e:  # older CLIs/regions: keep the requested version
         print(f"k8s      : could not list EKS versions ({type(e).__name__}); using {s.k8s_version}")
 
+    neuron = neuron_ami(s) if "trn" in s.groups else None
+    if "trn" in s.groups:
+        print(f"ami      : trn-workers -> {neuron} (EKS-optimized AL2023 Neuron, k8s {s.k8s_version})")
     quotas = check_quotas(s, info)
     prices = hourly_prices(s, types)
+    if s.spot:
+        prices.update(spot_prices(s, [t for k, (t, _) in s.groups.items() if k != "system"], node_az))
+        for t, score in spot_scores(s, accel, node_az).items():
+            verdict = "likely" if score >= 7 else "possible" if score >= 4 else "UNLIKELY: try another AZ/region"
+            print(f"spot     : {t:14s} placement score {score}/10 in {node_az} ({verdict})")
     total = 0.10  # EKS control plane, $/h
-    print("\nestimated on-demand cost while the cluster is up (AWS Pricing API, Linux, shared tenancy):")
+    print(f"\nestimated cost while the cluster is up (on-demand: AWS Pricing API"
+          f"{'; accelerators: latest Spot price in ' + node_az + ', not guaranteed' if s.spot else ''}):")
     for k, (t, n) in s.groups.items():
         p = prices.get(t)
         total += (p or 0) * n
-        print(f"   {k:7s} {n} x {t:14s} {'$%.3f/h each' % p if p else 'price n/a'}")
+        kind = "spot" if s.spot and k != "system" else "on-demand"
+        print(f"   {k:7s} {n} x {t:14s} {'$%.3f/h each' % p if p else 'price n/a'} ({kind})")
     print(f"   EKS control plane $0.10/h  (+ NAT gateway, EBS, S3, data transfer)\n   ≈ ${total:.2f} per hour")
     return {"account": account, "info": info, "node_az": node_az, "cluster_azs": cluster_azs,
-            "quotas": quotas, "hourly_usd": total}
+            "quotas": quotas, "hourly_usd": total, "neuron_ami": neuron}
 
 
 _QUOTA_NAME = {"g": "Running On-Demand G and VT instances", "p": "Running On-Demand P instances",
                "trn": "Running On-Demand Trn instances",
                "m": "Running On-Demand Standard (A, C, D, H, I, M, R, T, Z) instances"}
+
+
+_SPOT_QUOTA_NAME = {"g": "All G and VT Spot Instance Requests", "p": "All P Spot Instance Requests",
+                    "trn": "All Trn Spot Instance Requests"}
+MIN_EKSCTL = (0, 230)   # first release with k8s 1.36 assets (coredns-1.36.json)
+
+
+def neuron_ami(s: Settings) -> str:
+    """The EKS-optimized AL2023 *Neuron* AMI (kernel driver + runtime) for this k8s version. eksctl picks it only
+    for the instance types on its own Neuron list (trn1*, trn2.48xlarge, trn2u); for trn2.3xlarge it silently
+    uses the STANDARD AMI and the device plugin crashes with 'neuron driver is not running on the host'."""
+    name = f"/aws/service/eks/optimized-ami/{s.k8s_version}/amazon-linux-2023/x86_64/neuron/recommended/image_id"
+    return _boto(s, "ssm").get_parameter(Name=name)["Parameter"]["Value"]
+
+
+def check_eksctl(s: Settings) -> None:
+    out = subprocess.run(["eksctl", "version"], capture_output=True, text=True).stdout.strip()
+    m = re.match(r"(\d+)\.(\d+)", out)
+    if m and (int(m[1]), int(m[2])) < MIN_EKSCTL:
+        raise RuntimeError(f"eksctl {out.split('+')[0]} is too old for Kubernetes {s.k8s_version}: need >= "
+                           f"{'.'.join(map(str, MIN_EKSCTL))}.0 (brew upgrade eksctl)")
 
 
 def check_quotas(s: Settings, info: dict) -> dict:
@@ -182,9 +219,10 @@ def check_quotas(s: Settings, info: dict) -> dict:
         for q in page["Quotas"]:
             names[q["QuotaName"]] = q["Value"]
     need = {}
-    for t, n in s.groups.values():
+    for k, (t, n) in s.groups.items():
         fam = "trn" if t.startswith("trn") else t[0]
-        need[_QUOTA_NAME[fam]] = need.get(_QUOTA_NAME[fam], 0) + n * info[t]["VCpuInfo"]["DefaultVCpus"]
+        name = _SPOT_QUOTA_NAME[fam] if s.spot and k != "system" else _QUOTA_NAME[fam]
+        need[name] = need.get(name, 0) + n * info[t]["VCpuInfo"]["DefaultVCpus"]
     out = {}
     for name, vcpus in need.items():
         have = names.get(name)
@@ -212,6 +250,34 @@ def hourly_prices(s: Settings, types: list[str]) -> dict:
     return out
 
 
+def spot_prices(s: Settings, types: list[str], az: str) -> dict:
+    """Latest Linux Spot price per type in ``az`` (a price is not a promise of capacity)."""
+    ec2, out = _boto(s, "ec2"), {}
+    for t in types:
+        h = ec2.describe_spot_price_history(InstanceTypes=[t], AvailabilityZone=az, MaxResults=1,
+                                            ProductDescriptions=["Linux/UNIX"])["SpotPriceHistory"]
+        if h:
+            out[t] = float(h[0]["SpotPrice"])
+    return out
+
+
+def spot_scores(s: Settings, types: list[str], az: str) -> dict:
+    """EC2's 1-10 estimate that a Spot request for one of each type would succeed in ``az`` (a price only says
+    someone bought it once; a score of 1 meant 'UnfulfillableCapacity' for 20 min in sa-east-1). {} if unknown."""
+    ec2, out = _boto(s, "ec2"), {}
+    try:
+        zone_id = ec2.describe_availability_zones(ZoneNames=[az])["AvailabilityZones"][0]["ZoneId"]
+        for t in types:
+            scores = _boto(s, "ec2", region="us-east-1").get_spot_placement_scores(   # not callable from every region
+                InstanceTypes=[t], TargetCapacity=1, SingleAvailabilityZone=True, RegionNames=[s.region])
+            for r in scores["SpotPlacementScores"]:
+                if r.get("AvailabilityZoneId") == zone_id:
+                    out[t] = r["Score"]
+    except Exception as e:  # noqa: BLE001 - advisory only (and the emulator doesn't implement it)
+        print(f"spot     : placement scores unavailable ({type(e).__name__})")
+    return out
+
+
 # --------------------------------------------------------------------------- manifests
 def _worker_resources(itype: dict, extra: dict) -> dict:
     vcpu = itype["VCpuInfo"]["DefaultVCpus"]
@@ -236,6 +302,14 @@ def cluster_config(s: Settings, pre: dict) -> dict:
               "iam": {"withAddonPolicies": {"cloudWatch": True}}}
         if key != "system":
             ng["availabilityZones"] = [pre["node_az"]]      # accelerator nodes together, one AZ
+            # Private subnets (NAT): EFA nodes have several NICs and get no public IP, so in a public
+            # subnet they could reach neither the EKS endpoint nor ECR/PyPI.
+            ng["privateNetworking"] = True
+            if key == "trn" and pre.get("neuron_ami"):
+                ng["ami"] = pre["neuron_ami"]                # see neuron_ami(): don't let eksctl guess
+            if s.spot:
+                ng["spot"] = True                            # eksctl: Spot takes instanceTypes, not instanceType
+                ng["instanceTypes"] = [ng.pop("instanceType")]
             if n > 1 and _efa(pre["info"][t]) > 1:
                 ng["efaEnabled"] = True                      # EFA + placement group for multi-node
         ngs.append(ng)
@@ -260,7 +334,24 @@ def _pip_then_start(packages: str) -> dict:
     # KubeRay >= 1.1: with ray.io/overwrite-container-cmd the container runs OUR command, and the
     # generated `ray start ... --block` is handed over in $KUBERAY_GEN_RAY_START_CMD.
     return {"command": ["/bin/bash", "-lc", "--"],
-            "args": [f"pip install -q --no-cache-dir {packages} && exec $KUBERAY_GEN_RAY_START_CMD"]}
+            # eval, not a bare $VAR: bash would split --resources='{"neuron_cores": 4}' at the space.
+            "args": [f"ulimit -n 65536; pip install -q --no-cache-dir {packages} && eval exec \"$KUBERAY_GEN_RAY_START_CMD\""]}
+
+
+BUSYBOX_IMAGE = "public.ecr.aws/docker/library/busybox:1.37"
+
+
+def _wait_for_head(raycluster: str) -> dict:
+    """Workers wait for the head's GCS port. KubeRay's own wait-gcs-ready init container runs `ray health-check`
+    in the WORKER image, and the Neuron image has no Ray (pip installs it at start): `ray: command not found`
+    forever. So the operator's injection is off (KUBERAY_ENV) and this needs nothing but nc."""
+    svc = f"{raycluster}-head-svc.default.svc.cluster.local"
+    return {"name": "wait-for-head", "image": BUSYBOX_IMAGE,
+            "command": ["sh", "-c", f"until nc -z -w 2 {svc} 6379; do echo waiting for {svc}:6379; sleep 5; done"],
+            "resources": {"requests": {"cpu": "50m", "memory": "32Mi"}, "limits": {"cpu": "200m", "memory": "64Mi"}}}
+
+
+KUBERAY_ENV = ["--set", "env[0].name=ENABLE_INIT_CONTAINER_INJECTION", "--set-string", "env[0].value=false"]
 
 
 def _head(image: str, packages: str, env_vars: list, rsp: dict) -> dict:
@@ -295,6 +386,7 @@ def raycluster_gpu(s: Settings, pre: dict) -> dict:
                      "rayStartParams": {"num-gpus": str(gpus), "metrics-export-port": "8080"},
                      "template": {"spec": {
                          "nodeSelector": {"role": "gpu-worker"}, "serviceAccountName": "ray-s3",
+                         "initContainers": [_wait_for_head("ray-gpu")],
                          "tolerations": [{"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"}],
                          "containers": [{"name": "ray-worker", "image": GPU_IMAGE, **_pip_then_start(pkgs),
                                          "env": [{"name": "FI_PROVIDER", "value": "efa"}] if "vpc.amazonaws.com/efa" in extra else [],
@@ -327,12 +419,13 @@ def raycluster_trn(s: Settings, pre: dict) -> dict:
         "metadata": {"name": "ray-trn", "annotations": {"ray.io/overwrite-container-cmd": "true"}},
         "spec": {"rayVersion": RAY_VERSION,
                  "headGroupSpec": _head(TRN_IMAGE, pkgs, [{"name": "TORCH_DEVICE_BACKEND_AUTOLOAD", "value": "0"}],
-                                        {"resources": '"{\\"neuron_cores\\": 0}"'}),
+                                        {"resources": '\'{"neuron_cores": 0}\''}),
                  "workerGroupSpecs": [{
                      "groupName": "trn-workers", "replicas": n, "minReplicas": n, "maxReplicas": n,
-                     "rayStartParams": {"resources": f'"{{\\"neuron_cores\\": {cores}}}"', "metrics-export-port": "8080"},
+                     "rayStartParams": {"resources": f"'{{\"neuron_cores\": {cores}}}'", "metrics-export-port": "8080"},
                      "template": {"spec": {
                          "nodeSelector": {"role": "trn-worker"}, "serviceAccountName": "ray-s3",
+                         "initContainers": [_wait_for_head("ray-trn")],
                          "tolerations": [{"key": "aws.amazon.com/neuron", "operator": "Exists", "effect": "NoSchedule"}],
                          "containers": [{"name": "ray-worker", "image": TRN_IMAGE, **_pip_then_start(pkgs),
                                          "env": worker_env, "resources": _worker_resources(it, extra),
@@ -351,6 +444,8 @@ def write_manifests(s: Settings, pre: dict) -> dict:
         files["raycluster-trn.yaml"] = raycluster_trn(s, pre)
     for name, doc in files.items():
         (STATE / name).write_text(yaml.safe_dump(doc, sort_keys=False))
+    for stale in {"raycluster-gpu.yaml", "raycluster-trn.yaml"} - set(files):   # disabled now: drop the old file
+        (STATE / stale).unlink(missing_ok=True)
     (STATE / "settings.json").write_text(json.dumps({**s.__dict__, "account": pre["account"],
                                                      "created_at": None}, indent=2))
     return {k: STATE / k for k in files}
@@ -376,16 +471,19 @@ def create_cluster(s: Settings) -> None:
         run(s, ["aws", "eks", "update-kubeconfig", "--name", s.cluster, "--kubeconfig", kcfg])
     else:
         _mark_created()
-        run(s, ["eksctl", "create", "cluster", "-f", str(STATE / "cluster.yaml"), "--kubeconfig", kcfg], timeout=7200)
+        # eksctl's own Neuron device plugin only matches trn1*/trn2.48xlarge/trn2u (not trn2.3xlarge) and
+        # uses the chart's object names, so the chart couldn't replace it: skip it, install the chart below.
+        run(s, ["eksctl", "create", "cluster", "-f", str(STATE / "cluster.yaml"), "--kubeconfig", kcfg,
+                "--install-neuron-plugin=false"], timeout=7200)
     wait_device_plugins(s)
     run(s, ["helm", "repo", "add", "kuberay", "https://ray-project.github.io/kuberay-helm/", "--force-update"])
     run(s, ["helm", "upgrade", "--install", "kuberay-operator", "kuberay/kuberay-operator",
-            "--version", KUBERAY_VERSION, "--wait", "--kubeconfig", kcfg])
-    for f in ("raycluster-gpu.yaml", "raycluster-trn.yaml"):
-        if (STATE / f).exists():
-            run(s, ["kubectl", "apply", "-f", str(STATE / f)])
-    for rc in [r for r, f in (("ray-gpu", "raycluster-gpu.yaml"), ("ray-trn", "raycluster-trn.yaml"))
-               if (STATE / f).exists()]:
+            "--version", KUBERAY_VERSION, "--wait", "--kubeconfig", kcfg, *KUBERAY_ENV])
+    wanted = [(r, f) for k, r, f in (("gpu", "ray-gpu", "raycluster-gpu.yaml"), ("trn", "ray-trn", "raycluster-trn.yaml"))
+              if k in s.groups]                    # only what's enabled NOW, never a file left by an earlier run
+    for _, f in wanted:
+        run(s, ["kubectl", "apply", "-f", str(STATE / f)])
+    for rc, _ in wanted:
         run(s, ["kubectl", "wait", "--for=condition=RayClusterProvisioned", f"raycluster/{rc}", "--timeout=40m"])
     run(s, ["kubectl", "get", "rayclusters,pods", "-o", "wide"])
 
@@ -397,6 +495,13 @@ def _mark_created() -> None:
     f.write_text(json.dumps(d, indent=2))
 
 
+def install_neuron_chart(s: Settings) -> None:
+    """The Neuron device plugin (its node affinity covers trn2.3xlarge, eksctl's doesn't)."""
+    run(s, ["helm", "upgrade", "--install", "neuron-helm-chart", "oci://public.ecr.aws/neuron/neuron-helm-chart",
+            "--version", NEURON_HELM_VERSION, "-n", "kube-system", "--set", "npd.enabled=false",
+            "--set", "scheduler.enabled=false", "--kubeconfig", str(STATE / "kubeconfig")])
+
+
 def wait_device_plugins(s: Settings, timeout_s: int = 900) -> None:
     """eksctl installs the NVIDIA and Neuron device plugins for accelerated node groups; verify the
     nodes advertise the devices, and fall back to the Helm charts if they don't."""
@@ -404,6 +509,9 @@ def wait_device_plugins(s: Settings, timeout_s: int = 900) -> None:
                                              ("trn", "trn-worker", "aws.amazon.com/neuron"))
             if key in s.groups}
     t0, installed = time.time(), set()
+    if "trn" in s.groups:
+        install_neuron_chart(s)
+        installed.add("aws.amazon.com/neuron")
     while True:
         nodes = json.loads(run(s, ["kubectl", "get", "nodes", "-o", "json"], quiet=True))["items"]
         missing = [(role, res) for role, res in want.items()
@@ -423,9 +531,7 @@ def wait_device_plugins(s: Settings, timeout_s: int = 900) -> None:
                     run(s, ["helm", "upgrade", "--install", "nvdp", "nvdp/nvidia-device-plugin", "-n", "kube-system",
                             "--kubeconfig", str(STATE / "kubeconfig")])
                 else:
-                    run(s, ["helm", "upgrade", "--install", "neuron-helm-chart", "oci://public.ecr.aws/neuron/neuron-helm-chart",
-                            "--version", NEURON_HELM_VERSION, "-n", "kube-system", "--set", "npd.enabled=false",
-                            "--set", "scheduler.enabled=false", "--kubeconfig", str(STATE / "kubeconfig")])
+                    install_neuron_chart(s)
         if time.time() - t0 > timeout_s:
             raise RuntimeError(f"devices never showed up: {missing}")
         time.sleep(20)
@@ -477,7 +583,10 @@ def job(s: Settings, entrypoint: list[str], *, address: str = "http://127.0.0.1:
            "--runtime-env-json", json.dumps(runtime_env)]
     if entrypoint_num_gpus:
         cmd += ["--entrypoint-num-gpus", str(entrypoint_num_gpus)]
-    out = sh(cmd + ["--", *entrypoint], env=env(s), keep=keep, check=False, timeout=7200)
+    # RAY_ADDRESS beats --address in the Ray CLI, and env() points it at the GPU cluster (8265): without this a
+    # Trainium job went to 8265 (refused, or worse, the wrong cluster).
+    e = {**env(s), "RAY_ADDRESS": address, "RAY_API_SERVER_ADDRESS": address}
+    out = sh(cmd + ["--", *entrypoint], env=e, keep=keep, check=False, timeout=7200)
     if check and ("succeeded" not in out or "SUCCESS" not in out):
         raise RuntimeError("job did not succeed; see the output above")
     return out
@@ -501,6 +610,8 @@ def teardown(s: Settings, *, delete_bucket: bool = True) -> None:
             run(s, ["kubectl", "delete", "-f", str(STATE / f), "--ignore-not-found", "--wait=true"], check=False)
     run(s, ["eksctl", "delete", "cluster", "--name", s.cluster, "--region", s.region, "--wait",
             "--disable-nodegroup-eviction"], check=False, timeout=7200)
+    if delete_bucket and not s.bucket:   # teardown right after the Settings cell: no preflight ran
+        s.bucket = f"comic-ray-{_boto(s, 'sts').get_caller_identity()['Account']}-{s.region}"
     if delete_bucket and s.bucket:
         import boto3
         b = boto3.Session(profile_name=s.profile, region_name=s.region).resource("s3").Bucket(s.bucket)
@@ -520,8 +631,15 @@ def leftovers(s: Settings) -> None:
         {"Name": "tag:eks:cluster-name", "Values": [s.cluster]},
         {"Name": "instance-state-name", "Values": ["pending", "running", "stopping", "stopped"]}])["Reservations"]
         for i in r["Instances"]]
-    stacks = [x["StackName"] for x in cfn.list_stacks(StackStatusFilter=[
-        "CREATE_COMPLETE", "CREATE_IN_PROGRESS", "UPDATE_COMPLETE", "DELETE_IN_PROGRESS", "DELETE_FAILED"])["StackSummaries"]
-        if x["StackName"].startswith(f"eksctl-{s.cluster}-")]
+    stacks = [x["StackName"] for page in cfn.get_paginator("list_stacks").paginate(StackStatusFilter=[
+        "CREATE_COMPLETE", "CREATE_IN_PROGRESS", "UPDATE_COMPLETE", "DELETE_IN_PROGRESS", "DELETE_FAILED"])
+        for x in page["StackSummaries"] if x["StackName"].startswith(f"eksctl-{s.cluster}-")]
     clusters = [c for c in eks.list_clusters()["clusters"] if c == s.cluster]
-    print(f"leftovers: EKS={clusters or 'none'}  EC2={inst or 'none'}  CloudFormation={stacks or 'none'}")
+    bucket = s.bucket or f"comic-ray-{_boto(s, 'sts').get_caller_identity()['Account']}-{s.region}"
+    try:
+        _boto(s, "s3").head_bucket(Bucket=bucket)
+        b = [bucket]
+    except Exception:
+        b = []
+    print(f"leftovers: EKS={clusters or 'none'}  EC2={inst or 'none'}  CloudFormation={stacks or 'none'}  "
+          f"S3={b or 'none'}")
