@@ -17,7 +17,7 @@ Two editions of the same notebook, both generated (edit the builders, not the `.
 | Notebook | Runs on | Cost | Status |
 |---|---|---|---|
 | [`emulator-who-really-runs-your-training-job.ipynb`](emulator-who-really-runs-your-training-job.ipynb) | this laptop: AWS emulator + local 3-node Ray (`tools/build_notebook.py`) | none | executed end to end, outputs saved |
-| [`who-really-runs-your-training-job.ipynb`](who-really-runs-your-training-job.ipynb) | **your AWS account**: real EKS, GPU (g5 / p5) and Trainium2 (trn2) nodes, S3 via IRSA, KubeRay (`tools/build_real_notebook.py`, `comic/realaws.py`) | billable; preflight prints live prices | generated and statically validated, **not yet run against AWS** |
+| [`who-really-runs-your-training-job.ipynb`](who-really-runs-your-training-job.ipynb) | **your AWS account**: real EKS, GPU (g5 / p5) and Trainium2 (trn2) nodes, S3 via IRSA, KubeRay (`tools/build_real_notebook.py`, `comic/realaws.py`) | billable; preflight prints live prices and Spot placement scores | **Trainium path ran on AWS** (2026-12-08, trn2.3xlarge Spot, ap-southeast-4c, ≈ $1.80/h): panels 1, 3, 4, 5, 12, 13. Defaults are Trainium-only; GPU panels skip with a note, **not yet run on AWS** |
 
 ```bash
 uv venv -p 3.12 .venv && uv pip install -p .venv/bin/python pip -r requirements.txt
@@ -35,7 +35,7 @@ Laptop edition without the notebook:
 ```
 
 ### The real-AWS edition in one paragraph
-Set `PROFILE` (and optionally `REGION`, `SIZE`). The read-only **preflight** checks your identity, which AZs offer each
+**Trainium-only for now:** the defaults (`REGION="ap-southeast-4"`, `NODE_AZ="ap-southeast-4c"`, `ENABLE_GPU=False`, `SPOT=True`) build one trn2.3xlarge Spot node and the system node. The GPU panels (2, 6, 7, 8, 9, 11 and the CUDA halves of 3, 12, 13) print a skip note; they need a GPU node group in the same AZ as trn2 with Spot capacity, which no AZ had on 2026-12-08. Set `ENABLE_GPU=True` and a region/AZ where preflight shows both. Set `PROFILE` (and optionally `REGION`, `SIZE`). The read-only **preflight** checks your identity, which AZs offer each
 instance type, your EC2 vCPU quotas, the EKS versions, and **live on-demand prices**. It then renders the eksctl
 config and two RayClusters from EC2's own instance data. Nothing is created until you set `CREATE_CLUSTER = True` and
 paste your account id into `CONFIRM_ACCOUNT`. Every panel then runs as a real `ray job submit` through a port-forward,
