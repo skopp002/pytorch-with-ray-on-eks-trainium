@@ -6,6 +6,8 @@ import shutil
 import sys
 import tarfile
 
+import pytest
+
 import worker
 from claude_runner import RunResult
 
@@ -220,3 +222,78 @@ def test_classify_picks_existing_or_new(tmp_path, monkeypatch):
                        fetch=fetch, put=put, make_runner=Router)
     assert res == {"job_id": "9-r", "status": "classified", "usecase": "site", "new": False, "reason": "same site"}
     assert classify.parse('BEGIN_USECASE {"usecase": "CloudFront App"} END_USECASE', ["demo"])["new"] is True
+
+
+# ---- requirements.txt that pip rejects: the model gets pip's error and fixes the pin, the job goes on ----
+
+PIP_TAIL = ("ERROR: Could not find a version that satisfies the requirement cfn-lint==0.90.4 (from versions: "
+            + ", ".join(f"1.{i}.0" for i in range(60)) + ")\n[notice] A new release of pip is available\n"
+            "ERROR: No matching distribution found for cfn-lint==0.90.4\n")
+
+
+def test_venv_error_puts_pips_error_lines_first():
+    exc = worker.VenvError("usecases/site/requirements.txt", PIP_TAIL)
+    head = str(exc)[:500]                     # what the CI job log shows
+    assert "No matching distribution found for cfn-lint==0.90.4" in head
+    assert "No matching distribution found for cfn-lint==0.90.4" in exc.errors
+
+
+def _git_repo(tmp_path, req):
+    import subprocess
+    import usecase
+    repo = tmp_path / "repo"
+    (repo / "usecases/site").mkdir(parents=True)
+    (repo / "usecases/site/requirements.txt").write_text(req)
+    for cmd in (["init", "-q"], ["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "x"]):
+        subprocess.run(["git", *cmd], cwd=repo, check=True)
+    return str(repo), usecase.UseCase(name="site", root="usecases/site", manifest={})
+
+
+def _pip_accepts_only(good, monkeypatch):
+    def fake(repo, uc, log):
+        text = open(os.path.join(repo, uc.root, "requirements.txt")).read()
+        if good not in text:
+            raise worker.VenvError(f"{uc.root}/requirements.txt", PIP_TAIL)
+        return "/venv"
+    monkeypatch.setattr(worker, "ensure_venv", fake)
+
+
+def test_rejected_pin_is_repaired_and_committed(tmp_path, monkeypatch):
+    repo, uc = _git_repo(tmp_path, "cfn-lint==0.90.4\npytest\n")
+    _pip_accepts_only("cfn-lint==1.59.0", monkeypatch)
+
+    class Fixer:
+        prompts = []
+        def __init__(self, cwd, may_write, env):
+            assert may_write("usecases/site/requirements.txt") and not may_write("usecases/site/app.py")
+            self.cwd = cwd
+        def run(self, prompt, *, system_append, max_turns):
+            Fixer.prompts.append(prompt)
+            with open(os.path.join(self.cwd, "usecases/site/requirements.txt"), "w") as fh:
+                fh.write("cfn-lint==1.59.0\npytest\n")
+            with open(os.path.join(self.cwd, "usecases/site/app.py"), "w") as fh:   # out of scope: reverted
+                fh.write("sneaky\n")
+            return RunResult(ok=True, subtype="success", text="pinned 1.59.0", turns=2)
+
+    repairs = []
+    assert worker.ensure_venv_repaired(repo, uc, [], Fixer, repairs) == "/venv"
+    assert "No matching distribution found for cfn-lint==0.90.4" in Fixer.prompts[0]
+    assert repairs[0]["changed"] and repairs[0]["reverted"] == ["usecases/site/app.py"]
+    assert not os.path.exists(os.path.join(repo, "usecases/site/app.py"))
+    assert worker._git(repo, "log", "-1", "--format=%s").startswith("Fix requirements.txt so pip can install it")
+
+
+def test_repair_gives_up_when_the_model_changes_nothing(tmp_path, monkeypatch):
+    repo, uc = _git_repo(tmp_path, "cfn-lint==0.90.4\n")
+    _pip_accepts_only("never", monkeypatch)
+
+    class Idle:
+        def __init__(self, cwd, may_write, env):
+            pass
+        def run(self, prompt, *, system_append, max_turns):
+            return RunResult(ok=True, subtype="success", text="nothing", turns=1)
+
+    repairs = []
+    with pytest.raises(worker.VenvError, match="No matching distribution"):
+        worker.ensure_venv_repaired(repo, uc, [], Idle, repairs)
+    assert len(repairs) == 1 and not repairs[0]["changed"]
