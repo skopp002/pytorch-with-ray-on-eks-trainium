@@ -1,0 +1,12 @@
+[
+  {
+    "ParameterKey": "EnvironmentName",
+    "ParameterValue": "dev",
+    "UsePreviousValue": false
+  },
+  {
+    "ParameterKey": "DomainName",
+    "ParameterValue": "",
+    "UsePreviousValue": false
+  }
+]
