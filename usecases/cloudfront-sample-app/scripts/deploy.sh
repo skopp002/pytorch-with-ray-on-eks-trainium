@@ -130,6 +130,7 @@ deploy_stack() {
     log_info "Deploying CloudFormation stack: ${STACK_NAME}"
 
     local parameters_args=""
+    local param_entries=()
 
     # If no command line overrides, use parameters file if it exists
     if [[ -z "${ENV_NAME:-}" && -z "${DOMAIN_NAME:-}" ]]; then
@@ -139,14 +140,18 @@ deploy_stack() {
     else
         # Build parameters from command line overrides
         if [[ -n "${ENV_NAME:-}" ]]; then
-            parameters_args="--parameters ParameterKey=EnvironmentName,ParameterValue=${ENV_NAME}"
+            param_entries+=("ParameterKey=EnvironmentName,ParameterValue=${ENV_NAME}")
         fi
         if [[ -n "${DOMAIN_NAME:-}" ]]; then
-            if [[ -z "${parameters_args}" ]]; then
-                parameters_args="--parameters ParameterKey=DomainName,ParameterValue=${DOMAIN_NAME}"
-            else
-                parameters_args="${parameters_args} --parameters ParameterKey=DomainName,ParameterValue=${DOMAIN_NAME}"
-            fi
+            param_entries+=("ParameterKey=DomainName,ParameterValue=${DOMAIN_NAME}")
+        fi
+
+        # Build single --parameters argument with all entries
+        if [[ ${#param_entries[@]} -gt 0 ]]; then
+            parameters_args="--parameters"
+            for param in "${param_entries[@]}"; do
+                parameters_args="${parameters_args} ${param}"
+            done
         fi
     fi
 

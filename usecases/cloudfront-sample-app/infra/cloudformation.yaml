@@ -28,9 +28,11 @@ Resources:
     Properties:
       BucketName: !Sub cloudfront-sample-app-${AWS::AccountId}-${EnvironmentName}
       AccessControl: Private
-      WebsiteConfiguration:
-        IndexDocument: index.html
-        ErrorDocument: index.html
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
       Tags:
         - Key: Name
           Value: !Sub CloudFrontSampleApp-${EnvironmentName}-WebsiteBucket
@@ -105,7 +107,7 @@ Resources:
                   - logs:CreateLogGroup
                   - logs:CreateLogStream
                   - logs:PutLogEvents
-                Resource: arn:aws:logs:*:*:*
+                Resource: !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/cloudfront-sample-app-hello-${EnvironmentName}:*
       Tags:
         - Key: Name
           Value: !Sub CloudFrontSampleApp-${EnvironmentName}-LambdaRole
@@ -129,17 +131,25 @@ Resources:
           import os
 
           def lambda_handler(event, context):
+              # Create ISO formatted timestamp with Z suffix (e.g., "2026-12-08T10:30:00Z")
+              timestamp = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')
+
+              # Build response
+              response = {
+                  "message": "Hello from API",
+                  "region": os.environ.get('AWS_REGION', 'us-east-1'),
+                  "time": timestamp
+              }
+
               return {
-                  'statusCode': 200,
-                  'headers': {
-                      'Content-Type': 'application/json',
-                      'Access-Control-Allow-Origin': '*'
+                  "statusCode": 200,
+                  "headers": {
+                      "Content-Type": "application/json",
+                      "Access-Control-Allow-Origin": "*",  # Enable CORS for CloudFront
+                      "Access-Control-Allow-Methods": "GET, OPTIONS",
+                      "Access-Control-Allow-Headers": "Content-Type"
                   },
-                  'body': json.dumps({
-                      'message': 'Hello from API',
-                      'region': os.environ.get('AWS_REGION', 'us-east-1'),
-                      'time': datetime.datetime.utcnow().isoformat() + 'Z'
-                  })
+                  "body": json.dumps(response)
               }
       Role: !GetAtt LambdaExecutionRole.Arn
       Timeout: 10
@@ -246,8 +256,8 @@ Resources:
               Cookies:
                 Forward: none
             MinTTL: 0
-            DefaultTTL: 30
-            MaxTTL: 300
+            DefaultTTL: 0
+            MaxTTL: 0
             Compress: true
         Aliases: !If [HasCustomDomain, [!Ref DomainName], !Ref "AWS::NoValue"]
         DefaultRootObject: index.html

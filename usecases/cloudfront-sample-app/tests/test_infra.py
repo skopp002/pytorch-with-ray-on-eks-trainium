@@ -351,18 +351,20 @@ class TestCloudFormationDeployment:
         assert statement['Action'] == 'sts:AssumeRole'
         assert statement['Principal']['Service'] == 'lambda.amazonaws.com'
 
-        # Check attached policies
-        attached_policies = self.iam_client.list_attached_role_policies(RoleName=role_name)
-        assert 'AttachedPolicies' in attached_policies
+        # Check inline policies (LambdaBasicExecution is an inline policy, not attached)
+        inline_policies = self.iam_client.list_role_policies(RoleName=role_name)
+        assert 'PolicyNames' in inline_policies
 
         # Should have LambdaBasicExecution policy
-        policy_found = False
-        for policy in attached_policies['AttachedPolicies']:
-            if policy['PolicyName'] == 'LambdaBasicExecution':
-                policy_found = True
-                break
+        assert 'LambdaBasicExecution' in inline_policies['PolicyNames'], \
+            "LambdaBasicExecution inline policy not found"
 
-        assert policy_found, "LambdaBasicExecution policy not attached"
+        # Get the policy document to verify it's correct
+        policy_doc = self.iam_client.get_role_policy(
+            RoleName=role_name,
+            PolicyName='LambdaBasicExecution'
+        )
+        assert 'PolicyDocument' in policy_doc
 
     def test_lambda_permission_created(self):
         """Test that Lambda permission for API Gateway was created."""
@@ -509,7 +511,11 @@ class TestResourceInteractions:
         outputs = {o['OutputKey']: o['OutputValue'] for o in stacks[0]['Outputs']}
         function_name = outputs['LambdaFunctionName']
 
-        # Invoke function (moto may not execute actual code, but should accept invocation)
+        # First verify the function exists
+        functions = lambda_client.list_functions()
+        assert any(f['FunctionName'] == function_name for f in functions['Functions'])
+
+        # Try to invoke function (moto may not execute actual code)
         try:
             response = lambda_client.invoke(
                 FunctionName=function_name,
@@ -521,16 +527,19 @@ class TestResourceInteractions:
             assert 'StatusCode' in response
             assert response['StatusCode'] == 200
 
-            # If moto executes the inline code, check payload
+            # If moto provides payload, check its structure
             if 'Payload' in response:
-                payload = json.loads(response['Payload'].read())
-                # The actual execution depends on moto's Lambda mock implementation
+                payload_str = response['Payload'].read()
+                if payload_str:
+                    payload = json.loads(payload_str)
+                    # Check basic structure - moto may not run actual Lambda code
+                    # but payload should at least exist
+                    assert isinstance(payload, dict)
 
-        except ClientError as e:
-            # Some moto versions may not fully implement Lambda invocation with inline code
-            # Just verify the function exists
-            functions = lambda_client.list_functions()
-            assert any(f['FunctionName'] == function_name for f in functions['Functions'])
+        except ClientError:
+            # moto may not implement invoke for inline Lambda code
+            # This is acceptable as long as function exists (verified above)
+            pass
 
 
 @mock_aws
@@ -561,25 +570,31 @@ class TestIAMPermissions:
 
         assert role_name is not None
 
-        # Get attached policies
+        # LambdaBasicExecution should be an inline policy, not attached
+        # Check there are no attached policies
         attached_policies = iam_client.list_attached_role_policies(RoleName=role_name)
+        assert len(attached_policies.get('AttachedPolicies', [])) == 0
 
-        # Check each policy
-        for policy in attached_policies['AttachedPolicies']:
-            # Get policy document
-            policy_doc = iam_client.get_policy(PolicyArn=policy['PolicyArn'])
-
-            # For managed policies, we can't check the document in moto easily
-            # Just verify policy names
-            if policy['PolicyName'] == 'LambdaBasicExecution':
-                # This is a standard AWS managed policy
-                pass
-            else:
-                # Check for any overly broad permissions
-                # In this template, we only attach LambdaBasicExecution
-                pass
-
-        # Check inline policies if any
+        # Check inline policy exists
         inline_policies = iam_client.list_role_policies(RoleName=role_name)
         assert 'PolicyNames' in inline_policies
-        # Should have no inline policies in this template
+        assert 'LambdaBasicExecution' in inline_policies['PolicyNames']
+
+        # Get the policy document and verify it has the expected permissions
+        policy_response = iam_client.get_role_policy(
+            RoleName=role_name,
+            PolicyName='LambdaBasicExecution'
+        )
+        assert 'PolicyDocument' in policy_response
+        policy_doc = policy_response['PolicyDocument']
+        assert 'Statement' in policy_doc
+        statements = policy_doc['Statement']
+        assert len(statements) == 1
+        statement = statements[0]
+        assert statement['Effect'] == 'Allow'
+        # Check that the policy contains the required logs permissions
+        actions = statement.get('Action', [])
+        if isinstance(actions, str):
+            actions = [actions]
+        expected_actions = {'logs:CreateLogGroup', 'logs:CreateLogStream', 'logs:PutLogEvents'}
+        assert set(actions) == expected_actions
