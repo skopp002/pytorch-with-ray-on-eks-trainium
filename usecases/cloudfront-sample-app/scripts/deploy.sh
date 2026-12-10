@@ -131,22 +131,22 @@ deploy_stack() {
 
     local parameters_args=""
 
-    # Build parameters from parameters.json or command line overrides
-    if [[ -f "${PARAMETERS_FILE}" ]]; then
-        parameters_args="--parameters file://${PARAMETERS_FILE}"
-    fi
-
-    # Override EnvironmentName if provided
-    if [[ -n "${ENV_NAME:-}" ]]; then
-        parameters_args="--parameters ParameterKey=EnvironmentName,ParameterValue=${ENV_NAME}"
-    fi
-
-    # Override DomainName if provided
-    if [[ -n "${DOMAIN_NAME:-}" ]]; then
-        if [[ -z "${parameters_args}" ]]; then
-            parameters_args="--parameters ParameterKey=DomainName,ParameterValue=${DOMAIN_NAME}"
-        else
-            parameters_args="${parameters_args} --parameters ParameterKey=DomainName,ParameterValue=${DOMAIN_NAME}"
+    # If no command line overrides, use parameters file if it exists
+    if [[ -z "${ENV_NAME:-}" && -z "${DOMAIN_NAME:-}" ]]; then
+        if [[ -f "${PARAMETERS_FILE}" ]]; then
+            parameters_args="--parameters file://${PARAMETERS_FILE}"
+        fi
+    else
+        # Build parameters from command line overrides
+        if [[ -n "${ENV_NAME:-}" ]]; then
+            parameters_args="--parameters ParameterKey=EnvironmentName,ParameterValue=${ENV_NAME}"
+        fi
+        if [[ -n "${DOMAIN_NAME:-}" ]]; then
+            if [[ -z "${parameters_args}" ]]; then
+                parameters_args="--parameters ParameterKey=DomainName,ParameterValue=${DOMAIN_NAME}"
+            else
+                parameters_args="${parameters_args} --parameters ParameterKey=DomainName,ParameterValue=${DOMAIN_NAME}"
+            fi
         fi
     fi
 
@@ -157,8 +157,7 @@ deploy_stack() {
             --stack-name "${STACK_NAME}" \
             --template-body "file://${TEMPLATE_FILE}" \
             ${parameters_args} \
-            --capabilities CAPABILITY_IAM CAPABILITY_NAMED_IAM \
-            --on-failure ROLLBACK
+            --capabilities CAPABILITY_IAM CAPABILITY_NAMED_IAM
 
         log_info "Waiting for stack update to complete..."
         aws cloudformation wait stack-update-complete --stack-name "${STACK_NAME}"

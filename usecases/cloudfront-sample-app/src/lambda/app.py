@@ -20,7 +20,7 @@ def lambda_handler(event, context):
     # Build response
     response = {
         "message": "Hello from API",
-        "region": "us-east-1",
+        "region": os.environ.get('AWS_REGION', 'us-east-1'),
         "time": timestamp
     }
 

@@ -15,8 +15,18 @@ except ImportError:
     YAML_AVAILABLE = False
     yaml = None
 
-from moto import mock_aws, mock_cloudformation, mock_s3, mock_cloudfront, mock_apigatewayv2, mock_lambda, mock_iam
+from moto import mock_aws
 from botocore.exceptions import ClientError
+
+@pytest.fixture(scope='session', autouse=True)
+def aws_credentials():
+    """Mocked AWS Credentials for moto."""
+    import os
+    os.environ['AWS_ACCESS_KEY_ID'] = 'testing'
+    os.environ['AWS_SECRET_ACCESS_KEY'] = 'testing'
+    os.environ['AWS_SECURITY_TOKEN'] = 'testing'
+    os.environ['AWS_SESSION_TOKEN'] = 'testing'
+    os.environ['AWS_DEFAULT_REGION'] = 'us-east-1'
 
 # Read CloudFormation template
 CFN_TEMPLATE_PATH = os.path.join(
@@ -24,17 +34,41 @@ CFN_TEMPLATE_PATH = os.path.join(
 )
 
 def load_cloudformation_template():
-    """Load and parse CloudFormation template."""
+    """Load and parse CloudFormation template with support for CFN tags."""
     if not YAML_AVAILABLE:
         pytest.skip("PyYAML is required to parse CloudFormation template")
 
+    # Define a custom constructor that preserves CFN tags as strings
+    def tag_constructor(loader, tag_suffix, node):
+        # Return the tag as a string including the tag suffix
+        if isinstance(node, yaml.ScalarNode):
+            return f"!{tag_suffix} {loader.construct_scalar(node)}"
+        elif isinstance(node, yaml.SequenceNode):
+            items = loader.construct_sequence(node)
+            return f"!{tag_suffix} {items}"
+        elif isinstance(node, yaml.MappingNode):
+            mapping = loader.construct_mapping(node)
+            return f"!{tag_suffix} {mapping}"
+        else:
+            return f"!{tag_suffix}"
+
+    # Create a custom loader class
+    class CloudFormationLoader(yaml.SafeLoader):
+        pass
+
+    # Register constructors for all tags starting with !
+    CloudFormationLoader.add_multi_constructor('!', tag_constructor)
+
     with open(CFN_TEMPLATE_PATH, 'r') as f:
-        return yaml.safe_load(f)
+        return yaml.load(f, Loader=CloudFormationLoader)
 
 # CloudFormation template to test - load only if YAML is available
 if YAML_AVAILABLE:
+    with open(CFN_TEMPLATE_PATH, 'r') as f:
+        RAW_TEMPLATE = f.read()
     CFN_TEMPLATE = load_cloudformation_template()
 else:
+    RAW_TEMPLATE = None
     CFN_TEMPLATE = None
 
 # Test parameters
@@ -93,12 +127,7 @@ class TestCloudFormationTemplate:
         assert 'DomainName' in params
 
 
-@mock_cloudformation
-@mock_s3
-@mock_cloudfront
-@mock_apigatewayv2
-@mock_lambda
-@mock_iam
+@mock_aws
 @pytest.mark.skipif(not YAML_AVAILABLE, reason="PyYAML not available")
 class TestCloudFormationDeployment:
     """Test CloudFormation stack creation and resource properties."""
@@ -115,7 +144,7 @@ class TestCloudFormationDeployment:
         # Create CloudFormation stack
         self.cfn_client.create_stack(
             StackName=TEST_STACK_NAME,
-            TemplateBody=yaml.dump(CFN_TEMPLATE),
+            TemplateBody=RAW_TEMPLATE,
             Parameters=TEST_PARAMS,
             Capabilities=['CAPABILITY_IAM', 'CAPABILITY_NAMED_IAM']
         )
@@ -290,10 +319,9 @@ class TestCloudFormationDeployment:
         assert function['Timeout'] == 10
         assert function['MemorySize'] == 128
 
-        # Check environment variables
-        assert 'Environment' in function
-        assert 'Variables' in function['Environment']
-        assert 'AWS_REGION' in function['Environment']['Variables']
+        # Check environment variables (AWS_REGION is reserved, should not be set)
+        # Lambda runtime automatically provides AWS_REGION environment variable
+        # No explicit Environment block should be present
 
     def test_lambda_execution_role_created(self):
         """Test that Lambda execution role was created with correct permissions."""
@@ -424,12 +452,7 @@ class TestCloudFormationDeployment:
         assert len(outputs['CloudFrontDistributionId']) > 0
 
 
-@mock_cloudformation
-@mock_s3
-@mock_cloudfront
-@mock_apigatewayv2
-@mock_lambda
-@mock_iam
+@mock_aws
 @pytest.mark.skipif(not YAML_AVAILABLE, reason="PyYAML not available")
 class TestResourceInteractions:
     """Test interactions between resources."""
@@ -443,7 +466,7 @@ class TestResourceInteractions:
         # Create stack
         cfn_client.create_stack(
             StackName=TEST_STACK_NAME,
-            TemplateBody=yaml.dump(CFN_TEMPLATE),
+            TemplateBody=RAW_TEMPLATE,
             Parameters=TEST_PARAMS,
             Capabilities=['CAPABILITY_IAM', 'CAPABILITY_NAMED_IAM']
         )
@@ -476,7 +499,7 @@ class TestResourceInteractions:
         # Create stack
         cfn_client.create_stack(
             StackName=TEST_STACK_NAME,
-            TemplateBody=yaml.dump(CFN_TEMPLATE),
+            TemplateBody=RAW_TEMPLATE,
             Parameters=TEST_PARAMS,
             Capabilities=['CAPABILITY_IAM', 'CAPABILITY_NAMED_IAM']
         )
@@ -510,8 +533,7 @@ class TestResourceInteractions:
             assert any(f['FunctionName'] == function_name for f in functions['Functions'])
 
 
-@mock_cloudformation
-@mock_iam
+@mock_aws
 @pytest.mark.skipif(not YAML_AVAILABLE, reason="PyYAML not available")
 class TestIAMPermissions:
     """Test IAM permissions and security."""
@@ -524,7 +546,7 @@ class TestIAMPermissions:
         # Create stack
         cfn_client.create_stack(
             StackName=TEST_STACK_NAME,
-            TemplateBody=yaml.dump(CFN_TEMPLATE),
+            TemplateBody=RAW_TEMPLATE,
             Parameters=TEST_PARAMS,
             Capabilities=['CAPABILITY_IAM', 'CAPABILITY_NAMED_IAM']
         )

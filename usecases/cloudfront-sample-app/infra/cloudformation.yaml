@@ -142,9 +142,6 @@ Resources:
                   })
               }
       Role: !GetAtt LambdaExecutionRole.Arn
-      Environment:
-        Variables:
-          AWS_REGION: !Ref AWS::Region
       Timeout: 10
       MemorySize: 128
       Tags:
