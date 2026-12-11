@@ -63,6 +63,8 @@ md("""
 > ☁️ **Real-AWS edition. This creates billable resources in your account.** The same panels with no account and
 > no cost are in [`emulator-who-really-runs-your-training-job.ipynb`](emulator-who-really-runs-your-training-job.ipynb).
 > Run that one first: it's the same code.
+>
+> 🧪 **Step-by-step test instructions** (prerequisites, what each cell should print, troubleshooting): [README → Testing the real-AWS notebook end to end](README.md#testing-the-real-aws-notebook-end-to-end).
 
 **What it builds** (all in one region, all tagged `project=who-really-runs-your-training-job`):
 
