@@ -14,6 +14,6 @@ Ray on SageMaker HyperPod integrates open-source KubeRay (RayCluster/RayJob/RayS
 
 ## Acceptance
 - **Must demonstrate:** The same `ray job submit`, with only --address changed; HyperPod cluster via the SageMaker API; hang-detection registration.
-- **Proven by:** `tests/test_panels.py::test_11_same_submit_on_hyperpod_path`
-- **Runs on the laptop stack:** yes (emulated HyperPod API)
+- **Checked offline by:** `tests/test_offline.py`, `tests/test_realaws_offline.py` (manifests vs CRD/eksctl schemas, no AWS)
+- **On real AWS** (the real-AWS notebook; a person runs it, never the agent): GPU panel: not yet run on AWS (needs ENABLE_GPU=True)
 - **Files:** `panels/11_or_let_hyperpod_run_ray/hyperpod_train_job.py`, `panels/11_or_let_hyperpod_run_ray/submit.sh`

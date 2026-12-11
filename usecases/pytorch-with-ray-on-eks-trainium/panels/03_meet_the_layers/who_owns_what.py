@@ -7,8 +7,7 @@ Asks each layer the only question it can answer:
 
     python who_owns_what.py
       - with a reachable cluster: Kubernetes answers with `kubectl get nodes`
-      - on the laptop stack: it answers from the (emulated) EKS node groups and
-        what each instance type advertises to Kubernetes
+      - without one, the Kubernetes line is skipped (PyTorch and Ray still answer)
 """
 
 import json
@@ -35,23 +34,7 @@ try:
         print(f"[Kubernetes] node {n['metadata']['name']}: cpu={alloc['cpu']} "
               f"memory={alloc['memory']} accelerators={acc or 'none'}")
 except (FileNotFoundError, subprocess.CalledProcessError) as e:
-    if os.environ.get("COMIC_LAPTOP") == "1":
-        import boto3
-
-        from comic import aws_facts
-        eks, cluster = boto3.client("eks"), os.environ["COMIC_CLUSTER"]
-        groups = [eks.describe_nodegroup(clusterName=cluster, nodegroupName=g)["nodegroup"]
-                  for g in eks.list_nodegroups(clusterName=cluster)["nodegroups"]]
-        view = aws_facts.node_view({g["instanceTypes"][0] for g in groups})
-        for g in groups:
-            itype = g["instanceTypes"][0]
-            a = view[itype]
-            acc = {k: a[k] for k in ACCEL_KEYS if k in a}
-            print(f"[Kubernetes] {g['scalingConfig']['desiredSize']} x {itype:14s} (node group {g['nodegroupName']}): "
-                  f"cpu={a['cpu']} memory={a['memory']} accelerators={acc or 'none'}")
-        print("[Kubernetes] (laptop: from the emulated EKS node groups; no kubelet is running)")
-    else:
-        print(f"[Kubernetes] no cluster reachable ({type(e).__name__}) -- skipping")
+    print(f"[Kubernetes] no cluster reachable ({type(e).__name__}) -- skipping")
 
 # --- PyTorch: owns the math, has no idea which machine it landed on ---
 model = TinyDecoder()

@@ -6,11 +6,8 @@ accelerator (here: per CPU slot), wires up the torch process group, and
 reported checkpoint when a worker dies -- the thing plain DDP/FSDP can't do
 (compare panel 6).
 
-    # laptop (starts a local Ray, or attaches to one from `ray start --head`):
+    # one machine (starts a local Ray, or attaches to one from `ray start --head`):
     python ray_train_fsdp.py --kill-worker 1 --kill-at-step 60
-
-    # laptop stack (python -m comic.laptop up): checkpoints go to S3 in the AWS emulator
-    python ray_train_fsdp.py --storage-path s3://comic-ray-ckpt/ray-results
 
     # on the EKS RayCluster (raycluster.yaml), checkpoints to real S3 via the pod's IAM role:
     ray job submit --address http://localhost:8265 --working-dir ../.. -- \
@@ -135,7 +132,7 @@ def main():
     marker = os.path.join(STATE_DIR, "worker_already_crashed")
     if os.path.exists(marker):
         os.remove(marker)
-    if sys.platform == "darwin":  # laptop run: keep gloo on loopback
+    if sys.platform == "darwin":  # macOS: keep gloo on loopback
         os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo0")
 
     # py_modules ships the comic package (the model) to every Ray Train worker.
@@ -143,7 +140,7 @@ def main():
         "py_modules": [os.path.join(ROOT, "comic")],
         "env_vars": {k: os.environ[k] for k in ["GLOO_SOCKET_IFNAME"] if k in os.environ},
     })
-    # s3://... -> a pyarrow S3 filesystem (the emulator on the laptop, real S3 on EKS).
+    # s3://... -> a pyarrow S3 filesystem (real S3, credentials from the pod's IAM role on EKS).
     filesystem, storage_path = storage.split(args.storage_path)
 
     trainer = TorchTrainer(
@@ -152,7 +149,7 @@ def main():
             "steps": args.steps, "ckpt_every": args.ckpt_every, "kill_worker": args.kill_worker,
             "kill_at_step": args.kill_at_step, "state_dir": STATE_DIR,
         },
-        # One worker per GPU on the cluster; per CPU slot on a laptop.
+        # One worker per GPU on the cluster; per CPU slot without GPUs.
         scaling_config=ScalingConfig(num_workers=args.num_workers, use_gpu=args.use_gpu),
         run_config=RunConfig(
             name=args.name,

@@ -5,10 +5,6 @@ node that advertises them, exactly like ``GPU``:
 
     ScalingConfig(num_workers=4, resources_per_worker={"neuron_cores": 1})
 
-    # laptop stack: lands on the emulated trn-worker-0 (neuron_cores: 8); math on CPU/gloo,
-    # and Ray's own NEURON_RT_VISIBLE_CORES assignment is printed per worker
-    python ray_on_trainium.py
-
     # real Trainium (Neuron SDK >= 2.33 "TorchNeuron": torch-neuronx, native device + backend)
     python ray_on_trainium.py --num-workers 4 --cores-per-worker 1      # trn2.3xlarge, LNC=2 -> 4 cores
 
@@ -19,8 +15,8 @@ On real Trainium this uses the native path that Neuron SDK 2.33+ provides (no to
     calls init_process_group) and ``RAY_EXPERIMENTAL_NOSET_NEURON_RT_VISIBLE_CORES=1`` (torch-neuronx
     pins cores by LOCAL_RANK itself, as under torchrun) -- see raycluster_trainium.yaml;
   * no ``dist.barrier()`` (not supported by the custom backend); sync with ``torch_neuronx.synchronize()``.
-Recipe from this repo's earlier trn2 work. Run here on the laptop stack only: the Trainium
-path has NOT been executed on trn hardware from this folder yet.
+Ran on trn2.3xlarge (Spot, ap-southeast-4c) on 2026-12-08 through the real-AWS notebook: 4 Ray Train
+workers x 1 logical NeuronCore. Without Neuron cores it falls back to the same loop on CPU/gloo.
 """
 
 import argparse
@@ -57,7 +53,7 @@ def train_func(config):
         for blk in model.blocks:
             fully_shard(blk, mesh=mesh)
         fully_shard(model, mesh=mesh)               # moves the shards onto the NeuronCores
-    else:                  # laptop: same loop on CPU, DDP over gloo
+    else:                  # no Neuron: same loop on CPU, DDP over gloo
         device = torch.device("cpu")
         model = ray.train.torch.prepare_model(TinyDecoder())
     cores = os.environ.get("NEURON_RT_VISIBLE_CORES", "?")

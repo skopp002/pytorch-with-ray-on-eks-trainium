@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Panel 13 -- the whole stack, bottom to top, with the dashboards watching.
 #
-# Each layer is the real snippet from its panel, run against the laptop stack
-# (python -m comic.laptop up) or a real cluster:
+# Each layer is the real snippet from its panel, run against the Ray cluster RAY_ADDRESS points at:
 #   Infrastructure         -> what accelerators torch / EC2 report (panel 12); S3 for checkpoints
 #   Resource orchestration -> EKS node groups (panel 5) or kubectl nodes (panel 1)
 #   Distributed framework  -> Ray Train (panel 7) then Ray Serve (panel 9)
@@ -13,19 +12,18 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 METRICS_URL=${METRICS_URL:-http://127.0.0.1:8080/metrics}
-ray status >/dev/null 2>&1 || { echo "no Ray cluster: run 'python -m comic.laptop up' first"; exit 1; }
+ray status >/dev/null 2>&1 || { echo "no Ray cluster reachable: set RAY_ADDRESS (e.g. the notebook's port-forward)"; exit 1; }
 
 echo "=== Infrastructure"
 python -c "import torch; a=torch.accelerator.current_accelerator() if torch.accelerator.is_available() else 'cpu'; print(f'   torch {torch.__version__}, local accelerator: {a} (training uses CPU/gloo here)')"
 BUCKET=${COMIC_BUCKET:-}
-[[ -n "$BUCKET" ]] && echo "   S3 bucket for checkpoints: s3://$BUCKET (${AWS_ENDPOINT_URL:-real S3})"
+[[ -n "$BUCKET" ]] && echo "   S3 bucket for checkpoints: s3://$BUCKET"
 
 echo "=== Resource orchestration"
 if kubectl get --raw=/readyz --request-timeout=10s >/dev/null 2>&1; then
   ./panels/01_racks_go_in/check_handoff.sh | tail -1 | sed 's/^/   /'
 elif [[ -n "${COMIC_CLUSTER:-}" ]]; then
   echo "   EKS cluster $COMIC_CLUSTER: $(aws eks describe-cluster --name "$COMIC_CLUSTER" --query cluster.status --output text), node groups: $(aws eks list-nodegroups --cluster-name "$COMIC_CLUSTER" --query 'nodegroups' --output text | tr '\t' ' ')"
-  echo "   (Ray nodes stand in for the pods: $(ray list nodes --format yaml 2>/dev/null | grep -c node_id) on this laptop)"
 fi
 
 echo "=== Distributed framework: Ray Train fine-tunes the PyTorch model (one worker crash injected)"

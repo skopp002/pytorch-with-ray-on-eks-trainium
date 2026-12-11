@@ -14,22 +14,28 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from comic.story import PANELS  # noqa: E402
 
-# panel -> (must demonstrate, tests that prove it, runs on the laptop?)
+# panel -> (must demonstrate, status on real AWS). Run on AWS only by a person (billable); the agent checks offline.
+TRN, GPU = "passed on trn2.3xlarge (2026-12-08)", "GPU panel: not yet run on AWS (needs ENABLE_GPU=True)"
 ACCEPT = {
-    1: ("Every node Ready, with OS, kernel, runtime and kubelet; read-only.", ["test_01_devops_handoff"], "opt-in KWOK"),
-    2: ("One `ray job submit` reaches every Ray node; no SSH, no hostnames.", ["test_02_one_submit_reaches_every_node"], "yes"),
-    3: ("Kubernetes reports device counts, PyTorch the model, Ray the workers; each knows only its own.", ["test_03_each_layer_answers_its_own_question"], "yes"),
-    4: ("Control-plane components and ports; a worker pod can't land on the control plane (server dry-run).", ["test_04_control_plane"], "opt-in KWOK"),
-    5: ("The EKS control plane is only an endpoint; only worker EC2 instances are in the account; the cluster config declares node groups only.", ["test_05_eks_control_plane_is_an_endpoint"], "yes (emulated AWS)"),
-    6: ("FSDP2 shards parameters across ranks; one lost rank blocks every survivor in the collective, then the job dies.", ["test_06_fsdp_shards_across_ranks", "test_06b_one_lost_rank_kills_the_job"], "yes"),
-    7: ("TorchTrainer + FailureConfig: an injected worker crash leads to a re-formed group that resumes from a checkpoint in S3.", ["test_07_ray_train_survives_a_crash_and_checkpoints_to_s3"], "yes"),
-    8: ("Tasks are stateless; actors keep state; a restarted actor starts over.", ["test_08_tasks_forget_actors_remember"], "yes"),
-    9: ("Serve replicas load panel 7's S3 checkpoint once; autoscaling goes from 1 to ≥2 replicas under load.", ["test_09_serve_loads_checkpoint_and_autoscales"], "yes"),
-    10: ("ray.serve.llm LLMConfig (vLLM prefix caching / SGLang); rayservice.yaml carries the same config.", ["test_10_llm_config_matches_rayservice"], "config check only (engine needs Linux GPU)"),
-    11: ("The same `ray job submit`, with only --address changed; HyperPod cluster via the SageMaker API; hang-detection registration.", ["test_11_same_submit_on_hyperpod_path"], "yes (emulated HyperPod API)"),
-    12: ("One loop picks cuda/nccl, neuron, or cpu/gloo; Ray pins NEURON_RT_VISIBLE_CORES per worker.", ["test_12_device_agnostic_ddp", "test_12b_ray_pins_neuron_cores_per_worker"], "yes (emulated NeuronCores; XLA path not run)"),
-    13: ("Bottom to top: train with a crash → S3 → serve → Prometheus metrics; all manifests CRD-valid.", ["test_13_whole_stack", "test_manifests_match_crd_schemas"], "yes"),
+    1: ("Every node Ready, with OS, kernel, runtime and kubelet; read-only.", TRN),
+    2: ("One `ray job submit` reaches every Ray node; no SSH, no hostnames.", GPU),
+    3: ("Kubernetes reports device counts, PyTorch the model, Ray the workers; each knows only its own.",
+        "Trainium half passed (2026-12-08); CUDA half not yet run"),
+    4: ("Control-plane components and ports; a worker pod can't land on the control plane (server dry-run).", TRN),
+    5: ("The EKS control plane is only an endpoint; only worker EC2 instances are in the account; the cluster config declares node groups only.", TRN),
+    6: ("FSDP2 shards parameters across ranks; one lost rank blocks every survivor in the collective, then the job dies.", GPU),
+    7: ("TorchTrainer + FailureConfig: an injected worker crash leads to a re-formed group that resumes from a checkpoint in S3.", GPU),
+    8: ("Tasks are stateless; actors keep state; a restarted actor starts over.", GPU),
+    9: ("Serve replicas load panel 7's S3 checkpoint once; autoscaling goes from 1 to ≥2 replicas under load.", GPU),
+    10: ("ray.serve.llm LLMConfig (vLLM prefix caching / SGLang); rayservice.yaml carries the same config.",
+         "config check only (the engines need a Linux GPU)"),
+    11: ("The same `ray job submit`, with only --address changed; HyperPod cluster via the SageMaker API; hang-detection registration.", GPU),
+    12: ("One loop picks cuda/nccl, neuron, or cpu/gloo; Ray pins NEURON_RT_VISIBLE_CORES per worker.",
+         "Trainium half passed: 4 workers x 1 NeuronCore (2026-12-08); CUDA half not yet run"),
+    13: ("Bottom to top: train with a crash → S3 → serve → Prometheus metrics; all manifests CRD-valid.",
+         "Trainium cluster metrics passed (2026-12-08); GPU train/serve not yet run"),
 }
+OFFLINE = "`tests/test_offline.py`, `tests/test_realaws_offline.py` (manifests vs CRD/eksctl schemas, no AWS)"
 
 
 def main() -> None:
@@ -39,7 +45,7 @@ def main() -> None:
         slug = re.sub(r"[^a-z0-9]+", "-", p["title"].lower().replace("'", "")).strip("-")
         folder = next((ROOT / "panels").glob(f"{n:02d}_*"))
         files = sorted(f.relative_to(ROOT).as_posix() for f in folder.iterdir() if f.is_file())
-        must, tests, laptop = ACCEPT[n]
+        must, real = ACCEPT[n]
         bubbles = "\n".join(f"- **{who}:** {text}" for who, text in p["bubbles"])
         (out / f"{n:02d}-{slug}.md").write_text(f"""# Panel {n} · {p['title']}
 *{p['subtitle']}* · generated by `tools/build_specs.py` from `comic/story.py`. Don't edit by hand.
@@ -55,8 +61,8 @@ def main() -> None:
 
 ## Acceptance
 - **Must demonstrate:** {must}
-- **Proven by:** {', '.join(f'`tests/test_panels.py::{t}`' for t in tests)}
-- **Runs on the laptop stack:** {laptop}
+- **Checked offline by:** {OFFLINE}
+- **On real AWS** (the real-AWS notebook; a person runs it, never the agent): {real}
 - **Files:** {', '.join(f'`{f}`' for f in files)}
 """)
     print(f"wrote {len(PANELS)} specs to {out.relative_to(ROOT)}/")

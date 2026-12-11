@@ -14,6 +14,6 @@ PyTorch runs on GPU (CUDA / NCCL) or Trainium (Neuron / XLA). Kubernetes schedul
 
 ## Acceptance
 - **Must demonstrate:** One loop picks cuda/nccl, neuron, or cpu/gloo; Ray pins NEURON_RT_VISIBLE_CORES per worker.
-- **Proven by:** `tests/test_panels.py::test_12_device_agnostic_ddp`, `tests/test_panels.py::test_12b_ray_pins_neuron_cores_per_worker`
-- **Runs on the laptop stack:** yes (emulated NeuronCores; XLA path not run)
+- **Checked offline by:** `tests/test_offline.py`, `tests/test_realaws_offline.py` (manifests vs CRD/eksctl schemas, no AWS)
+- **On real AWS** (the real-AWS notebook; a person runs it, never the agent): Trainium half passed: 4 workers x 1 NeuronCore (2026-12-08); CUDA half not yet run
 - **Files:** `panels/12_the_muscle_underneath/device_agnostic_train.py`, `panels/12_the_muscle_underneath/gpu_pod.yaml`, `panels/12_the_muscle_underneath/ray_on_trainium.py`, `panels/12_the_muscle_underneath/raycluster_trainium.yaml`, `panels/12_the_muscle_underneath/trainium_pod.yaml`

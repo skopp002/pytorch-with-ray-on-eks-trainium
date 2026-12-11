@@ -15,7 +15,7 @@ BLURB = ("A comic-strip tour of the distributed PyTorch training stack on AWS, f
          "home; from there each software layer takes over the job the layer above hands it. Follow "
          "one real job down the stack and back up again: fine-tuning, then serving, a "
          "customer-support chat assistant. Every panel has a runnable snippet, and every snippet "
-         "runs on this laptop.")
+         "runs on a real EKS cluster.")
 
 PANELS = {
     1: dict(

@@ -1,6 +1,6 @@
-"""Shared fixtures: the laptop stack (AWS emulator + 3-node Ray), started once per session."""
+"""Shared test setup: the use case's root on sys.path, and real AWS answers recorded for preflight."""
 
-import os
+import json
 import sys
 from pathlib import Path
 
@@ -9,26 +9,37 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from comic import laptop  # noqa: E402
+FACTS = json.loads((ROOT / "tests" / "data" / "aws_facts.json").read_text())   # tools/record_aws_facts.py
+ACCOUNT = "111122223333"                                                        # AWS's documentation account id
 
 
-def pytest_configure(config):
-    config.addinivalue_line("markers", "cluster: needs a Kubernetes API (opt-in laptop/k8s_up.sh)")
-    config.addinivalue_line("markers", "notebook: executes the whole notebook (~5 min)")
+class RecordedAws:
+    """Answers the read-only calls preflight makes, from EC2/EKS data recorded in a real account. Any other call
+    fails loudly: these tests never reach AWS."""
+
+    def __init__(self, service, region):
+        self.service, self.region = service, region
+
+    def get_caller_identity(self):
+        return {"Account": ACCOUNT, "Arn": f"arn:aws:iam::{ACCOUNT}:role/tester"}
+
+    def describe_instance_types(self, InstanceTypes):
+        return {"InstanceTypes": [FACTS["instance_types"][t] for t in InstanceTypes]}
+
+    def describe_instance_type_offerings(self, LocationType, Filters):
+        (t,) = Filters[0]["Values"]
+        return {"InstanceTypeOfferings": [{"InstanceType": t, "Location": az}
+                                          for az in FACTS["offerings"][self.region][t]]}
+
+    def describe_cluster_versions(self):
+        return {"clusterVersions": [{"clusterVersion": v} for v in FACTS["eks_versions"][self.region]]}
+
+    def __getattr__(self, name):
+        raise AssertionError(f"{self.service}.{name} is not recorded: the offline tests must not call it")
 
 
-@pytest.fixture(scope="session")
-def stack():
-    started = not laptop.ray_up()
-    info = laptop.up()
-    laptop.activate()                      # this process too: boto3 -> emulator, fake creds
-    os.environ["PIP_IN_RUNTIME_ENV"] = "0"
-    yield info
-    if started and os.environ.get("KEEP", "0") != "1":
-        laptop.down()
-
-
-@pytest.fixture(scope="session")
-def k8s(stack):
-    if not laptop.k8s_reachable():
-        pytest.skip("no Kubernetes API on the laptop (opt-in: laptop/k8s_up.sh)")
+@pytest.fixture
+def recorded_aws(monkeypatch):
+    from comic import realaws
+    monkeypatch.setattr(realaws, "_boto", lambda s, service, region=None: RecordedAws(service, region or s.region))
+    return FACTS

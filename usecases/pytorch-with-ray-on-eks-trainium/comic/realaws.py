@@ -12,7 +12,7 @@ and ``teardown`` deletes all of it.
     teardown(s)                        # deletes the cluster, node groups, IRSA role and (optionally) the bucket
 
 Isolation: a private kubeconfig (.state/real/kubeconfig) -- your ~/.kube/config is never read or
-written -- and the laptop emulator's variables (AWS_ENDPOINT_URL, fake keys) are stripped.
+written -- and ambient AWS_*/RAY_*/KUBECONFIG variables from your shell are stripped.
 """
 
 from __future__ import annotations
@@ -80,7 +80,7 @@ def env(s: Settings) -> dict:
     """Environment for talking to the REAL account and the REAL cluster only."""
     STATE.mkdir(parents=True, exist_ok=True)
     e = {k: v for k, v in os.environ.items()
-         if not k.startswith(("AWS_", "COMIC_", "RAY_", "KUBECONFIG"))}  # drop laptop + ambient creds
+         if not k.startswith(("AWS_", "COMIC_", "RAY_", "KUBECONFIG"))}  # drop ambient creds and endpoints
     e.update({
         "AWS_PROFILE": s.profile, "AWS_REGION": s.region, "AWS_DEFAULT_REGION": s.region,
         "KUBECONFIG": str(STATE / "kubeconfig"),
@@ -273,7 +273,7 @@ def spot_scores(s: Settings, types: list[str], az: str) -> dict:
             for r in scores["SpotPlacementScores"]:
                 if r.get("AvailabilityZoneId") == zone_id:
                     out[t] = r["Score"]
-    except Exception as e:  # noqa: BLE001 - advisory only (and the emulator doesn't implement it)
+    except Exception as e:  # noqa: BLE001 - advisory only
         print(f"spot     : placement scores unavailable ({type(e).__name__})")
     return out
 

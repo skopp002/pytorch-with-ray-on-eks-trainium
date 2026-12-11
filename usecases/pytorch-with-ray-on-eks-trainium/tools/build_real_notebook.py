@@ -2,9 +2,7 @@
 
     python tools/build_real_notebook.py        # writes the notebook, never executes it
 
-The laptop edition (emulator-who-really-runs-your-training-job.ipynb, tools/build_notebook.py)
-runs everything locally. This edition creates a real EKS cluster with GPU and Trainium node
-groups in the account you name, runs every panel there, and tears it all down. Nothing is
+It creates a real EKS cluster with GPU and Trainium node groups in the account you name, runs every panel there, and tears it all down. Nothing is
 created until you set CREATE_CLUSTER = True and type your account id into CONFIRM_ACCOUNT.
 """
 
@@ -60,9 +58,8 @@ md("""
 # Who Really Runs Your Training Job? — on real AWS
 ### The comic's 13 panels on a real Amazon EKS cluster with NVIDIA GPU and AWS Trainium2 nodes
 
-> ☁️ **Real-AWS edition. This creates billable resources in your account.** The same panels with no account and
-> no cost are in [`emulator-who-really-runs-your-training-job.ipynb`](emulator-who-really-runs-your-training-job.ipynb).
-> Run that one first: it's the same code.
+> ☁️ **This creates billable resources in your account.** Your laptop only drives AWS (`eksctl`, `kubectl`, `helm`,
+> `ray job submit` through port-forwards); every panel runs on the EKS nodes.
 >
 > 🧪 **Step-by-step test instructions** (prerequisites, what each cell should print, troubleshooting): [README → Testing the real-AWS notebook end to end](README.md#testing-the-real-aws-notebook-end-to-end).
 
@@ -85,7 +82,7 @@ The preflight cell prints **live on-demand prices** for your region. `small` is 
   `CONFIRM_ACCOUNT` equals the account preflight prints. Until then the *Create* cell stops "Run all" on purpose.
 * The last section tears everything down (`TEARDOWN_AT_END = True` by default) and lists anything left behind.
 
-**What's different from the laptop:** real Kubernetes and kubelets (panels 1 and 4 run for real), real devices
+**What runs for real:** Kubernetes and its kubelets (panels 1 and 4), the devices
 (`nvidia.com/gpu`, `aws.amazon.com/neuron`), real IAM (the Ray pods reach S3 through IRSA), NCCL on the GPUs,
 the TorchNeuron backend on Trainium, and a real Prometheus endpoint on the Ray head.
 
@@ -148,7 +145,7 @@ if who.returncode:
 print(f"profile    : {PROFILE} -> {who.stdout.strip()}")
 S = realaws.Settings(profile=PROFILE, region=REGION, cluster=CLUSTER, size=SIZE,
                      enable_gpu=ENABLE_GPU, enable_trainium=ENABLE_TRAINIUM, spot=SPOT, node_az=NODE_AZ or None)
-E = realaws.env(S)                                  # real account, private kubeconfig, no emulator variables
+E = realaws.env(S)                                  # real account, private kubeconfig, no ambient AWS_* settings
 print("node groups:", S.groups)
 print("kubeconfig :", E["KUBECONFIG"], "(private to this notebook)")
 """)
@@ -215,7 +212,7 @@ panel_header(1, "Racks Go In", "what the handoff looks like on a real cluster: e
 py('out = sh("panels/01_racks_go_in/check_handoff.sh", env=E)')
 md("""
 **Expect:** one line per node (`system`, `gpu-workers`, `trn-workers`) with *Amazon Linux 2023*, a 6.x kernel, containerd,
-and a kubelet matching the EKS version, then `SUCCESS: handoff complete`. Unlike the laptop, these are real kubelets.
+and a kubelet matching the EKS version, then `SUCCESS: handoff complete`.
 """)
 
 # =============================================================================== 2
@@ -253,7 +250,7 @@ for i in (i for r in res for i in r["Instances"]):
     print(f"{i['InstanceId']}  {i['InstanceType']:14s} {i['Placement']['AvailabilityZone']}  "
           f"nodegroup={tags.get('eks:nodegroup-name')}  launched by ASG {tags.get('aws:autoscaling:groupName', '?')[:40]}")
 """)
-md("**Expect:** the same shape as on the laptop, but these instances were launched by each node group's Auto Scaling group, which the emulator can't do (see EMULATOR.md).")
+md("**Expect:** only worker instances, each launched by its node group's Auto Scaling group: no API server or etcd host is in your account.")
 
 # =============================================================================== 6
 panel_header(6, "PyTorch Wants to Do Science", "FSDP2 over NCCL on real GPUs, and the same hang when one rank goes silent.")
@@ -296,7 +293,7 @@ for o in s3.list_objects_v2(Bucket=bucket, Prefix=key.rsplit("/", 1)[0] + "/").g
     if o["Key"].endswith("state.pt"):
         print(f"s3://{bucket}/{o['Key']}  ({o['Size']/1e6:.1f} MB)")
 """)
-md("**Real IAM at work:** the workers wrote to S3 with the `ray-s3` service account's IRSA role, which is scoped to this one bucket. The laptop emulator never checked any of that.")
+md("**Real IAM at work:** the workers wrote to S3 with the `ray-s3` service account's IRSA role, which is scoped to this one bucket.")
 
 # =============================================================================== 8
 panel_header(8, "Ray's Two Tools: Tasks & Actors", "the same stateless/stateful split, on real pods.")

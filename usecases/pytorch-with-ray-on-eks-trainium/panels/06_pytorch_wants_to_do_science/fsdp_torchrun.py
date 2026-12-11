@@ -4,7 +4,7 @@ Plain torch.distributed + FSDP2 (``fully_shard``): every rank holds a shard of
 the parameters, gradients and optimizer state; gradients are synced by
 collectives in every backward pass. You launch and babysit every rank yourself.
 
-    # 4 ranks on one laptop (CPU / gloo):
+    # 4 ranks on one machine (CPU / gloo):
     torchrun --nproc-per-node 4 --master-addr 127.0.0.1 --master-port 29500 fsdp_torchrun.py
 
     # Reproduce the comic's "one rank gone -> the whole collective HANGS":
@@ -46,7 +46,7 @@ def main():
     args = p.parse_args()
 
     # torchrun sets RANK / WORLD_SIZE / MASTER_ADDR -- by hand, per node.
-    if sys.platform == "darwin":  # laptop run: keep gloo on loopback
+    if sys.platform == "darwin":  # macOS: keep gloo on loopback
         os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo0")
     backend = "nccl" if torch.cuda.is_available() else "gloo"
     dist.init_process_group(backend, timeout=datetime.timedelta(seconds=args.timeout_s))

@@ -14,6 +14,6 @@ Ray Train's TorchTrainer launches one worker per GPU and sets up the torch proce
 
 ## Acceptance
 - **Must demonstrate:** TorchTrainer + FailureConfig: an injected worker crash leads to a re-formed group that resumes from a checkpoint in S3.
-- **Proven by:** `tests/test_panels.py::test_07_ray_train_survives_a_crash_and_checkpoints_to_s3`
-- **Runs on the laptop stack:** yes
+- **Checked offline by:** `tests/test_offline.py`, `tests/test_realaws_offline.py` (manifests vs CRD/eksctl schemas, no AWS)
+- **On real AWS** (the real-AWS notebook; a person runs it, never the agent): GPU panel: not yet run on AWS (needs ENABLE_GPU=True)
 - **Files:** `panels/07_ray_steps_in/ray_train_fsdp.py`, `panels/07_ray_steps_in/raycluster.yaml`, `panels/07_ray_steps_in/rayjob.yaml`

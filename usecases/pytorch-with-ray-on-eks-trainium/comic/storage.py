@@ -1,10 +1,8 @@
-"""One storage code path for the laptop emulator and for real AWS.
+"""One storage code path for Ray Train checkpoints and Ray Serve model loading.
 
-Ray Train writes checkpoints through a pyarrow filesystem, and Ray Serve reads
-them back through one. On EKS or HyperPod the default S3 filesystem picks up the
-pod's IAM role (IRSA / EKS Pod Identity). On the laptop, ``AWS_ENDPOINT_URL``
-points at the local AWS emulator (moto), and this module aims pyarrow there too.
-The training and serving code is the same in both places.
+Ray Train writes checkpoints through a pyarrow filesystem, and Ray Serve reads them back through
+one. On EKS or HyperPod the default S3 filesystem picks up the pod's IAM role (IRSA / EKS Pod
+Identity). ``AWS_ENDPOINT_URL[_S3]``, if set, points pyarrow at another S3-compatible endpoint.
 """
 
 from __future__ import annotations
@@ -15,12 +13,12 @@ from urllib.parse import urlparse
 
 
 def endpoint() -> Optional[str]:
-    """The S3 endpoint override, if any (set by ``comic.laptop`` on the laptop)."""
+    """The S3 endpoint override, if any (``AWS_ENDPOINT_URL_S3`` or ``AWS_ENDPOINT_URL``)."""
     return os.environ.get("AWS_ENDPOINT_URL_S3") or os.environ.get("AWS_ENDPOINT_URL")
 
 
 def s3_filesystem():
-    """A pyarrow S3 filesystem: the emulator on the laptop, real S3 elsewhere."""
+    """A pyarrow S3 filesystem: real S3 via the default credential chain, or the endpoint override."""
     import pyarrow.fs as pafs
 
     url = endpoint()

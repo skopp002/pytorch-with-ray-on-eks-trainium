@@ -13,6 +13,6 @@ DevOps owns the metal: power, OS, network, and the Kubernetes install — then h
 
 ## Acceptance
 - **Must demonstrate:** Every node Ready, with OS, kernel, runtime and kubelet; read-only.
-- **Proven by:** `tests/test_panels.py::test_01_devops_handoff`
-- **Runs on the laptop stack:** opt-in KWOK
+- **Checked offline by:** `tests/test_offline.py`, `tests/test_realaws_offline.py` (manifests vs CRD/eksctl schemas, no AWS)
+- **On real AWS** (the real-AWS notebook; a person runs it, never the agent): passed on trn2.3xlarge (2026-12-08)
 - **Files:** `panels/01_racks_go_in/check_handoff.sh`, `panels/01_racks_go_in/kubeadm-init.yaml`

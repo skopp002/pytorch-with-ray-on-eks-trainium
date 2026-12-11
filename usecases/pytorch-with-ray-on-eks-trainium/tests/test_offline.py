@@ -1,4 +1,4 @@
-"""Fast checks that need no running stack."""
+"""Fast checks that need no cluster and no AWS account."""
 
 import re
 
@@ -26,29 +26,19 @@ def test_tiny_decoder_trains_a_step():
     assert torch.isfinite(loss) and decode(encode("reset")) == "reset"
 
 
-def test_code_excerpts_point_at_real_lines():
-    """Every style.code() anchor in the notebook builder must still match its script."""
-    from pathlib import Path
-    root = Path(__file__).resolve().parent.parent
-    src = (root / "tools" / "build_notebook.py").read_text()
-    calls = re.findall(r'style\.code\("([^"]+)"(?:, start=r"([^"]+)")?', src)
-    assert calls
-    for path, start in calls:
-        text = (root / path).read_text()
-        if start:
-            assert any(re.search(start, l) for l in text.splitlines()), f"{path}: no line matches {start!r}"
+def _run(script, *args):
+    import os
+
+    from comic.run import sh
+    return sh([script, *args], quiet=True, env=dict(os.environ))
 
 
-def test_notebook_is_in_sync_with_builder():
-    """The committed notebook's cell sources must equal what tools/build_notebook.py generates."""
-    import importlib.util
-    from pathlib import Path
+def test_manifests_match_crd_schemas():
+    """Every panel YAML against its real schema (KubeRay v1.4.0, prometheus-operator); no cluster needed."""
+    assert "FAIL" not in _run("tools/validate_manifests.py")
 
-    import nbformat
-    root = Path(__file__).resolve().parent.parent
-    spec = importlib.util.spec_from_file_location("build_notebook", root / "tools" / "build_notebook.py")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    want = [c.source for c in mod.build().cells]
-    have = [c.source for c in nbformat.read(root / "emulator-who-really-runs-your-training-job.ipynb", 4).cells]
-    assert have == want, "notebook is stale: run python tools/build_notebook.py --execute"
+
+def test_10_llm_config_matches_rayservice():
+    """Panel 10's LLMConfig and rayservice.yaml carry the same engine config (the engines need a Linux GPU)."""
+    assert "rayservice.yaml deploys the same LLMConfig" in _run(
+        "panels/10_engine_inside_the_replica/serve_llm_engine.py", "--engine", "vllm", "--check")

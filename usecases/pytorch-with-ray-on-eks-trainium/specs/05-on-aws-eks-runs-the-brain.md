@@ -14,6 +14,6 @@ EKS runs a dedicated control plane per cluster across at least three Availabilit
 
 ## Acceptance
 - **Must demonstrate:** The EKS control plane is only an endpoint; only worker EC2 instances are in the account; the cluster config declares node groups only.
-- **Proven by:** `tests/test_panels.py::test_05_eks_control_plane_is_an_endpoint`
-- **Runs on the laptop stack:** yes (emulated AWS)
+- **Checked offline by:** `tests/test_offline.py`, `tests/test_realaws_offline.py` (manifests vs CRD/eksctl schemas, no AWS)
+- **On real AWS** (the real-AWS notebook; a person runs it, never the agent): passed on trn2.3xlarge (2026-12-08)
 - **Files:** `panels/05_eks_runs_the_brain/eks_brain.sh`, `panels/05_eks_runs_the_brain/eks_cluster.yaml`

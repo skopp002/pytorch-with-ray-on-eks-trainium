@@ -5,7 +5,7 @@ the matching collective backend:
 
     NVIDIA GPU  -> device "cuda"   -> backend "nccl"   (over EFA via aws-ofi-nccl)
     Trainium    -> device "neuron" -> backend "neuron" (TorchNeuron / torch-neuronx)
-    laptop      -> device "cpu"    -> backend "gloo"
+    no GPU/NC   -> device "cpu"    -> backend "gloo"
 
     torchrun --nproc-per-node 2 --master-addr 127.0.0.1 --master-port 29501 device_agnostic_train.py
 

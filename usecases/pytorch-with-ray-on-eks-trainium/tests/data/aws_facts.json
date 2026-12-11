@@ -1,0 +1,1129 @@
+{
+ "eks_versions": {
+  "ap-southeast-4": [
+   "1.32",
+   "1.33",
+   "1.34",
+   "1.35",
+   "1.36",
+   "1.37"
+  ],
+  "sa-east-1": [
+   "1.32",
+   "1.33",
+   "1.34",
+   "1.35",
+   "1.36",
+   "1.37"
+  ],
+  "us-east-2": [
+   "1.32",
+   "1.33",
+   "1.34",
+   "1.35",
+   "1.36",
+   "1.37"
+  ]
+ },
+ "instance_types": {
+  "g5.12xlarge": {
+   "GpuInfo": {
+    "Gpus": [
+     {
+      "Count": 4,
+      "GpuPartitionSize": 1.0,
+      "LogicalGpuCount": 4,
+      "Manufacturer": "NVIDIA",
+      "MemoryInfo": {
+       "SizeInMiB": 22888
+      },
+      "Name": "A10G",
+      "Workloads": [
+       "ml-ai",
+       "graphics"
+      ]
+     }
+    ],
+    "TotalGpuMemoryInMiB": 91552
+   },
+   "InstanceType": "g5.12xlarge",
+   "MemoryInfo": {
+    "SizeInMiB": 196608
+   },
+   "NetworkInfo": {
+    "ConnectionTrackingConfiguration": {
+     "DefaultTcpEstablishedTimeout": 432000,
+     "DefaultUdpStreamTimeout": 180,
+     "DefaultUdpTimeout": 30
+    },
+    "DefaultNetworkCardIndex": 0,
+    "EfaInfo": {
+     "MaximumEfaInterfaces": 1
+    },
+    "EfaSupported": true,
+    "EnaSrdSupported": false,
+    "EnaSupport": "required",
+    "EncryptionInTransitSupported": true,
+    "FlexibleEnaQueuesSupport": "unsupported",
+    "Ipv4AddressesPerInterface": 50,
+    "Ipv6AddressesPerInterface": 50,
+    "Ipv6Supported": true,
+    "MaximumNetworkCards": 1,
+    "MaximumNetworkInterfaces": 15,
+    "NetworkCards": [
+     {
+      "BaselineBandwidthInGbps": 40.0,
+      "DefaultEnaQueueCountPerInterface": 32,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 15,
+      "NetworkCardIndex": 0,
+      "NetworkPerformance": "40 Gigabit",
+      "PeakBandwidthInGbps": 40.0
+     }
+    ],
+    "NetworkPerformance": "40 Gigabit",
+    "SecondaryNetworkSupported": false
+   },
+   "ProcessorInfo": {
+    "Manufacturer": "AMD",
+    "SupportedArchitectures": [
+     "x86_64"
+    ],
+    "SustainedClockSpeedInGhz": 3.3
+   },
+   "VCpuInfo": {
+    "DefaultCores": 24,
+    "DefaultThreadsPerCore": 2,
+    "DefaultVCpus": 48
+   }
+  },
+  "m7i.2xlarge": {
+   "InstanceType": "m7i.2xlarge",
+   "MemoryInfo": {
+    "SizeInMiB": 32768
+   },
+   "NetworkInfo": {
+    "ConnectionTrackingConfiguration": {
+     "DefaultTcpEstablishedTimeout": 432000,
+     "DefaultUdpStreamTimeout": 180,
+     "DefaultUdpTimeout": 30
+    },
+    "DefaultNetworkCardIndex": 0,
+    "EfaSupported": false,
+    "EnaSrdSupported": false,
+    "EnaSupport": "required",
+    "EncryptionInTransitSupported": true,
+    "FlexibleEnaQueuesSupport": "unsupported",
+    "Ipv4AddressesPerInterface": 15,
+    "Ipv4AddressesPerSecondaryInterface": 0,
+    "Ipv6AddressesPerInterface": 15,
+    "Ipv6Supported": true,
+    "MaximumNetworkCards": 1,
+    "MaximumNetworkInterfaces": 4,
+    "NetworkCards": [
+     {
+      "BaselineBandwidthInGbps": 3.125,
+      "DefaultEnaQueueCountPerInterface": 8,
+      "InterfaceTypes": [
+       "interface"
+      ],
+      "MaximumNetworkInterfaces": 4,
+      "NetworkCardIndex": 0,
+      "NetworkPerformance": "Up to 12.5 Gigabit",
+      "PeakBandwidthInGbps": 12.5
+     }
+    ],
+    "NetworkPerformance": "Up to 12.5 Gigabit",
+    "SecondaryNetworkSupported": false
+   },
+   "ProcessorInfo": {
+    "Manufacturer": "Intel",
+    "SupportedArchitectures": [
+     "x86_64"
+    ],
+    "SupportedFeatures": [
+     "nested-virtualization",
+     "metal-compatibility"
+    ],
+    "SustainedClockSpeedInGhz": 3.2
+   },
+   "VCpuInfo": {
+    "DefaultCores": 4,
+    "DefaultThreadsPerCore": 2,
+    "DefaultVCpus": 8,
+    "ValidCores": [
+     1,
+     2,
+     3,
+     4
+    ],
+    "ValidThreadsPerCore": [
+     1,
+     2
+    ]
+   }
+  },
+  "p5.48xlarge": {
+   "GpuInfo": {
+    "Gpus": [
+     {
+      "Count": 8,
+      "GpuPartitionSize": 1.0,
+      "LogicalGpuCount": 8,
+      "Manufacturer": "NVIDIA",
+      "MemoryInfo": {
+       "SizeInMiB": 81920
+      },
+      "Name": "H100",
+      "Workloads": [
+       "ml-ai"
+      ]
+     }
+    ],
+    "TotalGpuMemoryInMiB": 655360
+   },
+   "InstanceType": "p5.48xlarge",
+   "MemoryInfo": {
+    "SizeInMiB": 2097152
+   },
+   "NetworkInfo": {
+    "ConnectionTrackingConfiguration": {
+     "DefaultTcpEstablishedTimeout": 432000,
+     "DefaultUdpStreamTimeout": 180,
+     "DefaultUdpTimeout": 30
+    },
+    "DefaultNetworkCardIndex": 0,
+    "EfaInfo": {
+     "MaximumEfaInterfaces": 32
+    },
+    "EfaSupported": true,
+    "EnaSrdSupported": true,
+    "EnaSupport": "required",
+    "EncryptionInTransitSupported": true,
+    "FlexibleEnaQueuesSupport": "unsupported",
+    "Ipv4AddressesPerInterface": 50,
+    "Ipv4AddressesPerSecondaryInterface": 0,
+    "Ipv6AddressesPerInterface": 50,
+    "Ipv6Supported": true,
+    "MaximumNetworkCards": 32,
+    "MaximumNetworkInterfaces": 64,
+    "NetworkCards": [
+     {
+      "BaselineBandwidthInGbps": 100.0,
+      "DefaultEnaQueueCountPerInterface": 32,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 2,
+      "NetworkCardIndex": 0,
+      "NetworkPerformance": "100 Gigabit",
+      "PeakBandwidthInGbps": 100.0
+     },
+     {
+      "BaselineBandwidthInGbps": 100.0,
+      "DefaultEnaQueueCountPerInterface": 32,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 2,
+      "NetworkCardIndex": 1,
+      "NetworkPerformance": "100 Gigabit",
+      "PeakBandwidthInGbps": 100.0
+     },
+     {
+      "BaselineBandwidthInGbps": 100.0,
+      "DefaultEnaQueueCountPerInterface": 32,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 2,
+      "NetworkCardIndex": 2,
+      "NetworkPerformance": "100 Gigabit",
+      "PeakBandwidthInGbps": 100.0
+     },
+     {
+      "BaselineBandwidthInGbps": 100.0,
+      "DefaultEnaQueueCountPerInterface": 32,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 2,
+      "NetworkCardIndex": 3,
+      "NetworkPerformance": "100 Gigabit",
+      "PeakBandwidthInGbps": 100.0
+     },
+     {
+      "BaselineBandwidthInGbps": 100.0,
+      "DefaultEnaQueueCountPerInterface": 32,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 2,
+      "NetworkCardIndex": 4,
+      "NetworkPerformance": "100 Gigabit",
+      "PeakBandwidthInGbps": 100.0
+     },
+     {
+      "BaselineBandwidthInGbps": 100.0,
+      "DefaultEnaQueueCountPerInterface": 32,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 2,
+      "NetworkCardIndex": 5,
+      "NetworkPerformance": "100 Gigabit",
+      "PeakBandwidthInGbps": 100.0
+     },
+     {
+      "BaselineBandwidthInGbps": 100.0,
+      "DefaultEnaQueueCountPerInterface": 32,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 2,
+      "NetworkCardIndex": 6,
+      "NetworkPerformance": "100 Gigabit",
+      "PeakBandwidthInGbps": 100.0
+     },
+     {
+      "BaselineBandwidthInGbps": 100.0,
+      "DefaultEnaQueueCountPerInterface": 32,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 2,
+      "NetworkCardIndex": 7,
+      "NetworkPerformance": "100 Gigabit",
+      "PeakBandwidthInGbps": 100.0
+     },
+     {
+      "BaselineBandwidthInGbps": 100.0,
+      "DefaultEnaQueueCountPerInterface": 32,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 2,
+      "NetworkCardIndex": 8,
+      "NetworkPerformance": "100 Gigabit",
+      "PeakBandwidthInGbps": 100.0
+     },
+     {
+      "BaselineBandwidthInGbps": 100.0,
+      "DefaultEnaQueueCountPerInterface": 32,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 2,
+      "NetworkCardIndex": 9,
+      "NetworkPerformance": "100 Gigabit",
+      "PeakBandwidthInGbps": 100.0
+     },
+     {
+      "BaselineBandwidthInGbps": 100.0,
+      "DefaultEnaQueueCountPerInterface": 32,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 2,
+      "NetworkCardIndex": 10,
+      "NetworkPerformance": "100 Gigabit",
+      "PeakBandwidthInGbps": 100.0
+     },
+     {
+      "BaselineBandwidthInGbps": 100.0,
+      "DefaultEnaQueueCountPerInterface": 32,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 2,
+      "NetworkCardIndex": 11,
+      "NetworkPerformance": "100 Gigabit",
+      "PeakBandwidthInGbps": 100.0
+     },
+     {
+      "BaselineBandwidthInGbps": 100.0,
+      "DefaultEnaQueueCountPerInterface": 32,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 2,
+      "NetworkCardIndex": 12,
+      "NetworkPerformance": "100 Gigabit",
+      "PeakBandwidthInGbps": 100.0
+     },
+     {
+      "BaselineBandwidthInGbps": 100.0,
+      "DefaultEnaQueueCountPerInterface": 32,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 2,
+      "NetworkCardIndex": 13,
+      "NetworkPerformance": "100 Gigabit",
+      "PeakBandwidthInGbps": 100.0
+     },
+     {
+      "BaselineBandwidthInGbps": 100.0,
+      "DefaultEnaQueueCountPerInterface": 32,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 2,
+      "NetworkCardIndex": 14,
+      "NetworkPerformance": "100 Gigabit",
+      "PeakBandwidthInGbps": 100.0
+     },
+     {
+      "BaselineBandwidthInGbps": 100.0,
+      "DefaultEnaQueueCountPerInterface": 32,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 2,
+      "NetworkCardIndex": 15,
+      "NetworkPerformance": "100 Gigabit",
+      "PeakBandwidthInGbps": 100.0
+     },
+     {
+      "BaselineBandwidthInGbps": 100.0,
+      "DefaultEnaQueueCountPerInterface": 32,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 2,
+      "NetworkCardIndex": 16,
+      "NetworkPerformance": "100 Gigabit",
+      "PeakBandwidthInGbps": 100.0
+     },
+     {
+      "BaselineBandwidthInGbps": 100.0,
+      "DefaultEnaQueueCountPerInterface": 32,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 2,
+      "NetworkCardIndex": 17,
+      "NetworkPerformance": "100 Gigabit",
+      "PeakBandwidthInGbps": 100.0
+     },
+     {
+      "BaselineBandwidthInGbps": 100.0,
+      "DefaultEnaQueueCountPerInterface": 32,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 2,
+      "NetworkCardIndex": 18,
+      "NetworkPerformance": "100 Gigabit",
+      "PeakBandwidthInGbps": 100.0
+     },
+     {
+      "BaselineBandwidthInGbps": 100.0,
+      "DefaultEnaQueueCountPerInterface": 32,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 2,
+      "NetworkCardIndex": 19,
+      "NetworkPerformance": "100 Gigabit",
+      "PeakBandwidthInGbps": 100.0
+     },
+     {
+      "BaselineBandwidthInGbps": 100.0,
+      "DefaultEnaQueueCountPerInterface": 32,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 2,
+      "NetworkCardIndex": 20,
+      "NetworkPerformance": "100 Gigabit",
+      "PeakBandwidthInGbps": 100.0
+     },
+     {
+      "BaselineBandwidthInGbps": 100.0,
+      "DefaultEnaQueueCountPerInterface": 32,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 2,
+      "NetworkCardIndex": 21,
+      "NetworkPerformance": "100 Gigabit",
+      "PeakBandwidthInGbps": 100.0
+     },
+     {
+      "BaselineBandwidthInGbps": 100.0,
+      "DefaultEnaQueueCountPerInterface": 32,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 2,
+      "NetworkCardIndex": 22,
+      "NetworkPerformance": "100 Gigabit",
+      "PeakBandwidthInGbps": 100.0
+     },
+     {
+      "BaselineBandwidthInGbps": 100.0,
+      "DefaultEnaQueueCountPerInterface": 32,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 2,
+      "NetworkCardIndex": 23,
+      "NetworkPerformance": "100 Gigabit",
+      "PeakBandwidthInGbps": 100.0
+     },
+     {
+      "BaselineBandwidthInGbps": 100.0,
+      "DefaultEnaQueueCountPerInterface": 32,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 2,
+      "NetworkCardIndex": 24,
+      "NetworkPerformance": "100 Gigabit",
+      "PeakBandwidthInGbps": 100.0
+     },
+     {
+      "BaselineBandwidthInGbps": 100.0,
+      "DefaultEnaQueueCountPerInterface": 32,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 2,
+      "NetworkCardIndex": 25,
+      "NetworkPerformance": "100 Gigabit",
+      "PeakBandwidthInGbps": 100.0
+     },
+     {
+      "BaselineBandwidthInGbps": 100.0,
+      "DefaultEnaQueueCountPerInterface": 32,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 2,
+      "NetworkCardIndex": 26,
+      "NetworkPerformance": "100 Gigabit",
+      "PeakBandwidthInGbps": 100.0
+     },
+     {
+      "BaselineBandwidthInGbps": 100.0,
+      "DefaultEnaQueueCountPerInterface": 32,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 2,
+      "NetworkCardIndex": 27,
+      "NetworkPerformance": "100 Gigabit",
+      "PeakBandwidthInGbps": 100.0
+     },
+     {
+      "BaselineBandwidthInGbps": 100.0,
+      "DefaultEnaQueueCountPerInterface": 32,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 2,
+      "NetworkCardIndex": 28,
+      "NetworkPerformance": "100 Gigabit",
+      "PeakBandwidthInGbps": 100.0
+     },
+     {
+      "BaselineBandwidthInGbps": 100.0,
+      "DefaultEnaQueueCountPerInterface": 32,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 2,
+      "NetworkCardIndex": 29,
+      "NetworkPerformance": "100 Gigabit",
+      "PeakBandwidthInGbps": 100.0
+     },
+     {
+      "BaselineBandwidthInGbps": 100.0,
+      "DefaultEnaQueueCountPerInterface": 32,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 2,
+      "NetworkCardIndex": 30,
+      "NetworkPerformance": "100 Gigabit",
+      "PeakBandwidthInGbps": 100.0
+     },
+     {
+      "BaselineBandwidthInGbps": 100.0,
+      "DefaultEnaQueueCountPerInterface": 32,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 2,
+      "NetworkCardIndex": 31,
+      "NetworkPerformance": "100 Gigabit",
+      "PeakBandwidthInGbps": 100.0
+     }
+    ],
+    "NetworkPerformance": "3200 Gigabit",
+    "SecondaryNetworkSupported": false
+   },
+   "ProcessorInfo": {
+    "Manufacturer": "AMD",
+    "SupportedArchitectures": [
+     "x86_64"
+    ],
+    "SustainedClockSpeedInGhz": 3.6
+   },
+   "VCpuInfo": {
+    "DefaultCores": 96,
+    "DefaultThreadsPerCore": 2,
+    "DefaultVCpus": 192,
+    "ValidCores": [
+     12,
+     24,
+     36,
+     48,
+     60,
+     72,
+     84,
+     96
+    ],
+    "ValidThreadsPerCore": [
+     1,
+     2
+    ]
+   }
+  },
+  "trn2.3xlarge": {
+   "InstanceType": "trn2.3xlarge",
+   "MemoryInfo": {
+    "SizeInMiB": 131072
+   },
+   "NetworkInfo": {
+    "ConnectionTrackingConfiguration": {
+     "DefaultTcpEstablishedTimeout": 432000,
+     "DefaultUdpStreamTimeout": 180,
+     "DefaultUdpTimeout": 30
+    },
+    "DefaultNetworkCardIndex": 0,
+    "EfaInfo": {
+     "MaximumEfaInterfaces": 1
+    },
+    "EfaSupported": true,
+    "EnaSrdSupported": true,
+    "EnaSupport": "required",
+    "EncryptionInTransitSupported": true,
+    "FlexibleEnaQueuesSupport": "unsupported",
+    "Ipv4AddressesPerInterface": 15,
+    "Ipv4AddressesPerSecondaryInterface": 0,
+    "Ipv6AddressesPerInterface": 15,
+    "Ipv6Supported": true,
+    "MaximumNetworkCards": 1,
+    "MaximumNetworkInterfaces": 2,
+    "NetworkCards": [
+     {
+      "BaselineBandwidthInGbps": 50.0,
+      "DefaultEnaQueueCountPerInterface": 16,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 2,
+      "NetworkCardIndex": 0,
+      "NetworkPerformance": "50 Gigabit",
+      "PeakBandwidthInGbps": 50.0
+     }
+    ],
+    "NetworkPerformance": "200 Gigabit",
+    "SecondaryNetworkSupported": false
+   },
+   "NeuronInfo": {
+    "NeuronDevices": [
+     {
+      "CoreInfo": {
+       "Count": 8,
+       "Version": 3
+      },
+      "Count": 1,
+      "MemoryInfo": {
+       "SizeInMiB": 524288
+      },
+      "Name": "Trainium2"
+     }
+    ],
+    "TotalNeuronDeviceMemoryInMiB": 524288
+   },
+   "ProcessorInfo": {
+    "Manufacturer": "Intel",
+    "SupportedArchitectures": [
+     "x86_64"
+    ],
+    "SustainedClockSpeedInGhz": 3.5
+   },
+   "VCpuInfo": {
+    "DefaultCores": 6,
+    "DefaultThreadsPerCore": 2,
+    "DefaultVCpus": 12,
+    "ValidCores": [
+     1,
+     2,
+     3,
+     4,
+     5,
+     6
+    ],
+    "ValidThreadsPerCore": [
+     1,
+     2
+    ]
+   }
+  },
+  "trn2.48xlarge": {
+   "InstanceType": "trn2.48xlarge",
+   "MemoryInfo": {
+    "SizeInMiB": 2097152
+   },
+   "NetworkInfo": {
+    "ConnectionTrackingConfiguration": {
+     "DefaultTcpEstablishedTimeout": 432000,
+     "DefaultUdpStreamTimeout": 180,
+     "DefaultUdpTimeout": 30
+    },
+    "DefaultNetworkCardIndex": 0,
+    "EfaInfo": {
+     "MaximumEfaInterfaces": 16
+    },
+    "EfaSupported": true,
+    "EnaSrdSupported": true,
+    "EnaSupport": "required",
+    "EncryptionInTransitSupported": true,
+    "FlexibleEnaQueuesSupport": "unsupported",
+    "Ipv4AddressesPerInterface": 50,
+    "Ipv4AddressesPerSecondaryInterface": 0,
+    "Ipv6AddressesPerInterface": 50,
+    "Ipv6Supported": true,
+    "MaximumNetworkCards": 16,
+    "MaximumNetworkInterfaces": 32,
+    "NetworkCards": [
+     {
+      "BaselineBandwidthInGbps": 200.0,
+      "DefaultEnaQueueCountPerInterface": 32,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 2,
+      "NetworkCardIndex": 0,
+      "NetworkPerformance": "200 Gigabit",
+      "PeakBandwidthInGbps": 200.0
+     },
+     {
+      "BaselineBandwidthInGbps": 200.0,
+      "DefaultEnaQueueCountPerInterface": 32,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 2,
+      "NetworkCardIndex": 1,
+      "NetworkPerformance": "200 Gigabit",
+      "PeakBandwidthInGbps": 200.0
+     },
+     {
+      "BaselineBandwidthInGbps": 200.0,
+      "DefaultEnaQueueCountPerInterface": 32,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 2,
+      "NetworkCardIndex": 2,
+      "NetworkPerformance": "200 Gigabit",
+      "PeakBandwidthInGbps": 200.0
+     },
+     {
+      "BaselineBandwidthInGbps": 200.0,
+      "DefaultEnaQueueCountPerInterface": 32,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 2,
+      "NetworkCardIndex": 3,
+      "NetworkPerformance": "200 Gigabit",
+      "PeakBandwidthInGbps": 200.0
+     },
+     {
+      "BaselineBandwidthInGbps": 200.0,
+      "DefaultEnaQueueCountPerInterface": 32,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 2,
+      "NetworkCardIndex": 4,
+      "NetworkPerformance": "200 Gigabit",
+      "PeakBandwidthInGbps": 200.0
+     },
+     {
+      "BaselineBandwidthInGbps": 200.0,
+      "DefaultEnaQueueCountPerInterface": 32,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 2,
+      "NetworkCardIndex": 5,
+      "NetworkPerformance": "200 Gigabit",
+      "PeakBandwidthInGbps": 200.0
+     },
+     {
+      "BaselineBandwidthInGbps": 200.0,
+      "DefaultEnaQueueCountPerInterface": 32,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 2,
+      "NetworkCardIndex": 6,
+      "NetworkPerformance": "200 Gigabit",
+      "PeakBandwidthInGbps": 200.0
+     },
+     {
+      "BaselineBandwidthInGbps": 200.0,
+      "DefaultEnaQueueCountPerInterface": 32,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 2,
+      "NetworkCardIndex": 7,
+      "NetworkPerformance": "200 Gigabit",
+      "PeakBandwidthInGbps": 200.0
+     },
+     {
+      "BaselineBandwidthInGbps": 200.0,
+      "DefaultEnaQueueCountPerInterface": 32,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 2,
+      "NetworkCardIndex": 8,
+      "NetworkPerformance": "200 Gigabit",
+      "PeakBandwidthInGbps": 200.0
+     },
+     {
+      "BaselineBandwidthInGbps": 200.0,
+      "DefaultEnaQueueCountPerInterface": 32,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 2,
+      "NetworkCardIndex": 9,
+      "NetworkPerformance": "200 Gigabit",
+      "PeakBandwidthInGbps": 200.0
+     },
+     {
+      "BaselineBandwidthInGbps": 200.0,
+      "DefaultEnaQueueCountPerInterface": 32,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 2,
+      "NetworkCardIndex": 10,
+      "NetworkPerformance": "200 Gigabit",
+      "PeakBandwidthInGbps": 200.0
+     },
+     {
+      "BaselineBandwidthInGbps": 200.0,
+      "DefaultEnaQueueCountPerInterface": 32,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 2,
+      "NetworkCardIndex": 11,
+      "NetworkPerformance": "200 Gigabit",
+      "PeakBandwidthInGbps": 200.0
+     },
+     {
+      "BaselineBandwidthInGbps": 200.0,
+      "DefaultEnaQueueCountPerInterface": 32,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 2,
+      "NetworkCardIndex": 12,
+      "NetworkPerformance": "200 Gigabit",
+      "PeakBandwidthInGbps": 200.0
+     },
+     {
+      "BaselineBandwidthInGbps": 200.0,
+      "DefaultEnaQueueCountPerInterface": 32,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 2,
+      "NetworkCardIndex": 13,
+      "NetworkPerformance": "200 Gigabit",
+      "PeakBandwidthInGbps": 200.0
+     },
+     {
+      "BaselineBandwidthInGbps": 200.0,
+      "DefaultEnaQueueCountPerInterface": 32,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 2,
+      "NetworkCardIndex": 14,
+      "NetworkPerformance": "200 Gigabit",
+      "PeakBandwidthInGbps": 200.0
+     },
+     {
+      "BaselineBandwidthInGbps": 200.0,
+      "DefaultEnaQueueCountPerInterface": 32,
+      "InterfaceTypes": [
+       "interface",
+       "efa",
+       "efa-only"
+      ],
+      "MaximumNetworkInterfaces": 2,
+      "NetworkCardIndex": 15,
+      "NetworkPerformance": "200 Gigabit",
+      "PeakBandwidthInGbps": 200.0
+     }
+    ],
+    "NetworkPerformance": "16x 200 Gigabit",
+    "SecondaryNetworkSupported": false
+   },
+   "NeuronInfo": {
+    "NeuronDevices": [
+     {
+      "CoreInfo": {
+       "Count": 8,
+       "Version": 3
+      },
+      "Count": 16,
+      "MemoryInfo": {
+       "SizeInMiB": 524288
+      },
+      "Name": "Trainium2"
+     }
+    ],
+    "TotalNeuronDeviceMemoryInMiB": 8388608
+   },
+   "ProcessorInfo": {
+    "Manufacturer": "Intel",
+    "SupportedArchitectures": [
+     "x86_64"
+    ],
+    "SustainedClockSpeedInGhz": 3.5
+   },
+   "VCpuInfo": {
+    "DefaultCores": 96,
+    "DefaultThreadsPerCore": 2,
+    "DefaultVCpus": 192,
+    "ValidCores": [
+     4,
+     6,
+     8,
+     10,
+     12,
+     14,
+     16,
+     18,
+     20,
+     22,
+     24,
+     26,
+     28,
+     30,
+     32,
+     34,
+     36,
+     38,
+     40,
+     42,
+     44,
+     46,
+     48,
+     50,
+     52,
+     54,
+     56,
+     58,
+     60,
+     62,
+     64,
+     66,
+     68,
+     70,
+     72,
+     74,
+     76,
+     78,
+     80,
+     82,
+     84,
+     86,
+     88,
+     90,
+     92,
+     94,
+     96
+    ],
+    "ValidThreadsPerCore": [
+     1,
+     2
+    ]
+   }
+  }
+ },
+ "note": "Real EC2/EKS answers for preflight, recorded read-only (describe_instance_types, describe_instance_type_offerings, describe_cluster_versions). Re-record with tools/record_aws_facts.py.",
+ "offerings": {
+  "ap-southeast-4": {
+   "g5.12xlarge": [],
+   "m7i.2xlarge": [
+    "ap-southeast-4a",
+    "ap-southeast-4b",
+    "ap-southeast-4c"
+   ],
+   "p5.48xlarge": [],
+   "trn2.3xlarge": [
+    "ap-southeast-4c"
+   ],
+   "trn2.48xlarge": []
+  },
+  "sa-east-1": {
+   "g5.12xlarge": [
+    "sa-east-1a",
+    "sa-east-1b"
+   ],
+   "m7i.2xlarge": [
+    "sa-east-1a",
+    "sa-east-1b",
+    "sa-east-1c"
+   ],
+   "p5.48xlarge": [
+    "sa-east-1c"
+   ],
+   "trn2.3xlarge": [
+    "sa-east-1a",
+    "sa-east-1b",
+    "sa-east-1c"
+   ],
+   "trn2.48xlarge": []
+  },
+  "us-east-2": {
+   "g5.12xlarge": [
+    "us-east-2a",
+    "us-east-2b",
+    "us-east-2c"
+   ],
+   "m7i.2xlarge": [
+    "us-east-2a",
+    "us-east-2b",
+    "us-east-2c"
+   ],
+   "p5.48xlarge": [
+    "us-east-2a",
+    "us-east-2b",
+    "us-east-2c"
+   ],
+   "trn2.3xlarge": [],
+   "trn2.48xlarge": [
+    "us-east-2a",
+    "us-east-2b",
+    "us-east-2c"
+   ]
+  }
+ },
+ "recorded": "2026-12-11"
+}

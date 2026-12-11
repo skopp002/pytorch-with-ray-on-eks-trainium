@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Panel 11 -- same job, three ways to reach the Ray dashboard / job server.
 #
-#   TARGET=local    ./submit.sh   # local `ray start --head` (laptop test)
+#   TARGET=local    ./submit.sh   # a local `ray start --head` on this machine
 #   TARGET=diy      ./submit.sh   # KubeRay on EKS: you own the port-forward
 #   TARGET=hyperpod ./submit.sh   # Ray on SageMaker HyperPod: IAM-auth endpoint
 #
@@ -14,7 +14,7 @@ TARGET=${TARGET:-local}
 RAY_CLUSTER=${RAY_CLUSTER:-ray-train}     # RayCluster name
 NAMESPACE=${NAMESPACE:-default}
 # Dependencies arrive per job via runtime_env -- no image rebuild. (PIP_IN_RUNTIME_ENV=0 skips the
-# pip step when the package is already in the image / venv, e.g. for fast laptop test runs.)
+# pip step when the package is already in the image / venv.)
 if [[ "${PIP_IN_RUNTIME_ENV:-1}" == 1 ]]; then PIP='"pip": ["toolkit-for-ray-on-sagemaker-ai"], '; else PIP=''; fi
 RUNTIME_ENV="{${PIP}\"excludes\": [\".venv\", \".state\", \".local-tools\"], \"env_vars\": {\"STEPS\": \"5\", \"NUM_WORKERS\": \"2\"}}"
 
@@ -23,13 +23,6 @@ case "$TARGET" in
     # Ray >= 2.5x enables token auth on `ray start`; the token lives in
     # ~/.ray/auth_token and clients only send it when told to.
     export RAY_AUTH_MODE=token
-    if [[ "${COMIC_LAPTOP:-0}" == 1 ]]; then
-      echo ">> the managed path, as the (emulated) SageMaker API shows it:"
-      aws sagemaker describe-cluster --cluster-name hp-ray --output text \
-        --query '[ClusterName, ClusterStatus, InstanceGroups[0].InstanceGroupName, InstanceGroups[0].InstanceType, InstanceGroups[0].TargetCount]' \
-        | awk '{printf "   cluster %s: %s, instance group %s = %s x %s\n", $1, $2, $3, $5, $4}'
-      echo "   (the real API also returns Orchestrator.Eks and NodeRecovery=Automatic; the emulator omits them)"
-    fi
     if ! ray status >/dev/null 2>&1; then
       ray start --head --num-cpus 8 --dashboard-port 8265 --disable-usage-stats >/dev/null
       STARTED_RAY=1

@@ -13,6 +13,6 @@ Ray Serve models an application as one or more Deployments; each Deployment runs
 
 ## Acceptance
 - **Must demonstrate:** Serve replicas load panel 7's S3 checkpoint once; autoscaling goes from 1 to ≥2 replicas under load.
-- **Proven by:** `tests/test_panels.py::test_09_serve_loads_checkpoint_and_autoscales`
-- **Runs on the laptop stack:** yes
+- **Checked offline by:** `tests/test_offline.py`, `tests/test_realaws_offline.py` (manifests vs CRD/eksctl schemas, no AWS)
+- **On real AWS** (the real-AWS notebook; a person runs it, never the agent): GPU panel: not yet run on AWS (needs ENABLE_GPU=True)
 - **Files:** `panels/09_ray_serve_takes_it_live/serve_chat.py`

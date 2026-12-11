@@ -1,8 +1,8 @@
 """The real-AWS edition, checked without an AWS account.
 
-Nothing here talks to real AWS: preflight runs against the laptop emulator (whose EC2
-instance data is real AWS data -- see EMULATOR.md), with the two services moto doesn't
-emulate (Pricing, Service Quotas) stubbed. The generated manifests are validated against
+Nothing here talks to AWS: preflight's EC2/EKS calls are answered from real answers recorded in an
+account (tests/data/aws_facts.json, tools/record_aws_facts.py); prices, quotas, Spot data and the
+Neuron AMI lookup are stubbed. The generated manifests are validated against
 the KubeRay v1.4.0 CRD schema and eksctl's own JSON schema.
 """
 
@@ -20,19 +20,21 @@ import yaml
 from comic import realaws
 
 ROOT = Path(__file__).resolve().parent.parent
+REAL_WHICH = shutil.which          # the `pre` fixture fakes shutil.which for preflight's tool check
 
 
 @pytest.fixture
-def pre(stack, monkeypatch, tmp_path):
+def pre(recorded_aws, monkeypatch, tmp_path):
     monkeypatch.setattr(realaws, "STATE", tmp_path)
     monkeypatch.setattr(realaws, "hourly_prices", lambda s, types: {t: 1.0 for t in types})
     monkeypatch.setattr(realaws, "check_quotas", lambda s, info: {})
-    monkeypatch.setattr(realaws, "check_eksctl", lambda s: None)          # tested below, not the laptop's eksctl
+    monkeypatch.setattr(realaws, "check_eksctl", lambda s: None)          # tested below, not this machine's eksctl
     monkeypatch.setattr(realaws, "spot_prices", lambda s, types, az: {t: 0.5 for t in types})
     monkeypatch.setattr(realaws, "spot_scores", lambda s, types, az: {t: 9 for t in types})
     monkeypatch.setattr(realaws, "neuron_ami", lambda s: "ami-0neuron0000000000")
-    def make(region="sa-east-1", **kw):   # EC2 offerings: trn2.3xlarge + g5.12xlarge share sa-east-1a
-        s = realaws.Settings(profile="default", region=region, **kw)   # laptop creds file -> emulator
+    monkeypatch.setattr(realaws.shutil, "which", lambda tool: f"/usr/bin/{tool}")   # aws/eksctl/kubectl/helm "installed"
+    def make(region="sa-east-1", **kw):   # recorded: trn2.3xlarge + g5.12xlarge share sa-east-1a and -1b
+        s = realaws.Settings(profile="default", region=region, **kw)
         return s, realaws.preflight(s)
     return make
 
@@ -42,12 +44,12 @@ def test_preflight_and_manifests(pre, size):
     from tools import validate_manifests as vm
     region = {"small": "sa-east-1", "comic": "us-east-2"}[size]
     s, p = pre(size=size, region=region)
-    assert p["account"] == "123456789012" and s.bucket == f"comic-ray-123456789012-{region}"
+    assert p["account"] == "111122223333" and s.bucket == f"comic-ray-111122223333-{region}"
     assert p["node_az"] in p["cluster_azs"] and len(p["cluster_azs"]) >= 2
     files = realaws.write_manifests(s, p)
     for name in ("raycluster-gpu.yaml", "raycluster-trn.yaml"):
         jsonschema.validate(yaml.safe_load(files[name].read_text()), vm.crd_schema("ray.io/v1", "RayCluster"))
-    if shutil.which("eksctl"):
+    if REAL_WHICH("eksctl"):
         schema = json.loads(subprocess.run(["eksctl", "utils", "schema"], capture_output=True, text=True).stdout)
         # validator_for(...)(schema), not jsonschema.validate: eksctl >= 0.233's schema has $refs with '|' that fail
         # the metaschema's uri-reference check, although they resolve fine.
@@ -95,9 +97,12 @@ def test_only_accelerators_you_enable(pre):
     assert "trn" not in s.groups and "raycluster-trn.yaml" not in realaws.write_manifests(s, p)
 
 
-def test_real_env_never_carries_the_emulator_or_your_default_kubeconfig(stack):
+def test_real_env_drops_ambient_aws_settings_and_your_default_kubeconfig(monkeypatch):
+    for k, v in {"AWS_ENDPOINT_URL": "http://127.0.0.1:4566", "AWS_ACCESS_KEY_ID": "x", "KUBECONFIG": "~/.kube/config",
+                 "RAY_ADDRESS": "http://elsewhere:8265"}.items():
+        monkeypatch.setenv(k, v)
     e = realaws.env(realaws.Settings(profile="someone"))
-    assert "AWS_ENDPOINT_URL" not in e and "AWS_ACCESS_KEY_ID" not in e and "COMIC_LAPTOP" not in e
+    assert "AWS_ENDPOINT_URL" not in e and "AWS_ACCESS_KEY_ID" not in e and e["RAY_ADDRESS"] == "http://127.0.0.1:8265"
     assert e["AWS_PROFILE"] == "someone" and e["KUBECONFIG"].endswith(".state/real/kubeconfig")
 
 
@@ -118,7 +123,7 @@ def test_real_notebook_in_sync_and_gated():
 
 def test_preflight_refuses_a_region_without_a_shared_az(pre):
     with pytest.raises(RuntimeError, match="no single AZ"):
-        pre(region="us-east-2")              # no trn2.3xlarge there in EC2's offering data
+        pre(region="us-east-2")              # recorded: no AZ in us-east-2 offers trn2.3xlarge
 
 
 def test_eksctl_too_old_for_the_k8s_version_is_refused(monkeypatch):

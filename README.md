@@ -26,7 +26,7 @@ enforce it). **How Ergo is doing:** [the scoreboard](#built-by-the-ergo-agent-th
 
 | Use case | What it is | Built by | Runs on |
 |---|---|---|---|
-| [`pytorch-with-ray-on-eks-trainium`](usecases/pytorch-with-ray-on-eks-trainium/README.md) | *Who Really Runs Your Training Job?*: a 13-panel comic about PyTorch + Ray on EKS, SageMaker HyperPod and Trainium, as two notebooks with a script and a test per panel | Claude Opus 5.5 (see disclaimer) | your laptop (AWS emulator + local 3-node Ray), or your AWS account (real EKS, GPU and Trainium2 nodes) |
+| [`pytorch-with-ray-on-eks-trainium`](usecases/pytorch-with-ray-on-eks-trainium/README.md) | *Who Really Runs Your Training Job?*: a 13-panel comic about PyTorch + Ray on EKS, SageMaker HyperPod and Trainium, as a notebook with a script per panel | Claude Opus 5.5 (see disclaimer) | your AWS account (real EKS, Trainium2 and optionally GPU nodes), driven from your laptop |
 
 **New use cases need no setup.** Write an issue, optionally labelled `Usecase: <name>`. Without the label,
 Ergo decides whether the issue belongs to an existing use case or starts a new one. A new one gets its

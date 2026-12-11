@@ -1,5 +1,5 @@
-# Laptop test env for this use case (Python 3.12). Versions are the ones the notebook,
-# run_all_local.sh and tests/ were last verified with on macOS arm64.
+# The notebook's venv for this use case (Python 3.12): drives AWS from your machine and runs the offline
+# tests. The panels themselves run in the cluster's images. Last verified on macOS arm64.
 #   uv venv -p 3.12 .venv && uv pip install -p .venv/bin/python pip -r requirements.txt
 # (`pip` itself must be in the venv: Ray's runtime_env {"pip": [...]} shells out to it.)
 
@@ -11,16 +11,14 @@ fastapi==0.165.0                          # panel 9: Serve ingress
 requests==2.34.2
 pydantic==2.14.4
 
-# the AWS emulator and AWS clients (AWS CLI v2 is also used by panels 5, 11, 13)
-moto[server]==5.2.6
+# AWS clients (AWS CLI v2 is also used by panels 5, 11, 13)
 boto3==1.44.18
-pyarrow==26.0.1                           # Ray Train <-> S3 (emulated) via pyarrow.fs.S3FileSystem
+pyarrow==26.0.1                           # Ray Train <-> S3 via pyarrow.fs.S3FileSystem
 
 # manifests, notebook, tests
 PyYAML==6.0.4
 jsonschema==4.26.0
 nbformat==5.11.1
-nbclient==0.11.0
 ipykernel==7.4.0
 pytest==9.2.0
 

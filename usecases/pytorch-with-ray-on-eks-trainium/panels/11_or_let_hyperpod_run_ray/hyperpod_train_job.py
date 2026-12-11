@@ -1,6 +1,6 @@
 """Panel 11 -- the job you submit: unchanged Ray Train code + HyperPod hang detection.
 
-The script is plain Ray Train (it runs on a laptop, DIY KubeRay, or HyperPod).
+The script is plain Ray Train (it runs on a local Ray, DIY KubeRay, or HyperPod).
 The only HyperPod-specific line is SageMakerLogMonitoring, which registers a
 "log line stopped appearing" rule with HyperPod's per-node Job Monitoring
 Agent; with action="cancel" the hung worker is killed and FailureConfig

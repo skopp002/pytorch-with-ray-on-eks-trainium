@@ -73,7 +73,7 @@ class SupportAssistant:
         from ray.train import Checkpoint
 
         from comic import storage
-        fs, path = storage.split(model_uri)  # s3:// -> emulator on the laptop, real S3 on EKS
+        fs, path = storage.split(model_uri)  # s3:// -> real S3 (the pod's IAM role on EKS)
         with Checkpoint(path, filesystem=fs).as_directory() as d:
             state = torch.load(os.path.join(d, "state.pt"), weights_only=False)
         self.model = TinyDecoder()

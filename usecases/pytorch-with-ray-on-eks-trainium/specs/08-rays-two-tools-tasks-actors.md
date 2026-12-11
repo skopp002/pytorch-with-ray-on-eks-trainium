@@ -13,6 +13,6 @@ Ray's docs define an Actor as "essentially a stateful worker," and a Ray Train w
 
 ## Acceptance
 - **Must demonstrate:** Tasks are stateless; actors keep state; a restarted actor starts over.
-- **Proven by:** `tests/test_panels.py::test_08_tasks_forget_actors_remember`
-- **Runs on the laptop stack:** yes
+- **Checked offline by:** `tests/test_offline.py`, `tests/test_realaws_offline.py` (manifests vs CRD/eksctl schemas, no AWS)
+- **On real AWS** (the real-AWS notebook; a person runs it, never the agent): GPU panel: not yet run on AWS (needs ENABLE_GPU=True)
 - **Files:** `panels/08_tasks_and_actors/tasks_and_actors.py`

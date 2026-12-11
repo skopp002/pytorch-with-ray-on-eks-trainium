@@ -15,6 +15,6 @@ vLLM owns the token hot path with PagedAttention (a paged KV-cache), continuous 
 
 ## Acceptance
 - **Must demonstrate:** ray.serve.llm LLMConfig (vLLM prefix caching / SGLang); rayservice.yaml carries the same config.
-- **Proven by:** `tests/test_panels.py::test_10_llm_config_matches_rayservice`
-- **Runs on the laptop stack:** config check only (engine needs Linux GPU)
+- **Checked offline by:** `tests/test_offline.py`, `tests/test_realaws_offline.py` (manifests vs CRD/eksctl schemas, no AWS)
+- **On real AWS** (the real-AWS notebook; a person runs it, never the agent): config check only (the engines need a Linux GPU)
 - **Files:** `panels/10_engine_inside_the_replica/rayservice.yaml`, `panels/10_engine_inside_the_replica/serve_llm_engine.py`

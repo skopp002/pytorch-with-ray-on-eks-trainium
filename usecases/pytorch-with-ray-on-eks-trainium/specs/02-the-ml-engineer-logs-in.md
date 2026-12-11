@@ -15,6 +15,6 @@ From here the story follows the software. Each layer takes over from the human a
 
 ## Acceptance
 - **Must demonstrate:** One `ray job submit` reaches every Ray node; no SSH, no hostnames.
-- **Proven by:** `tests/test_panels.py::test_02_one_submit_reaches_every_node`
-- **Runs on the laptop stack:** yes
+- **Checked offline by:** `tests/test_offline.py`, `tests/test_realaws_offline.py` (manifests vs CRD/eksctl schemas, no AWS)
+- **On real AWS** (the real-AWS notebook; a person runs it, never the agent): GPU panel: not yet run on AWS (needs ENABLE_GPU=True)
 - **Files:** `panels/02_ml_engineer_logs_in/hello_cluster.py`, `panels/02_ml_engineer_logs_in/submit.sh`

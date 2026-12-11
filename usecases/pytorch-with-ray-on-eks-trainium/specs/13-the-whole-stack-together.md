@@ -12,6 +12,6 @@ Bottom-up, one system: the metal runs the math → Kubernetes (or SageMaker Hype
 
 ## Acceptance
 - **Must demonstrate:** Bottom to top: train with a crash → S3 → serve → Prometheus metrics; all manifests CRD-valid.
-- **Proven by:** `tests/test_panels.py::test_13_whole_stack`, `tests/test_panels.py::test_manifests_match_crd_schemas`
-- **Runs on the laptop stack:** yes
+- **Checked offline by:** `tests/test_offline.py`, `tests/test_realaws_offline.py` (manifests vs CRD/eksctl schemas, no AWS)
+- **On real AWS** (the real-AWS notebook; a person runs it, never the agent): Trainium cluster metrics passed (2026-12-08); GPU train/serve not yet run
 - **Files:** `panels/13_the_whole_stack/fsx_pvc.yaml`, `panels/13_the_whole_stack/podmonitor.yaml`, `panels/13_the_whole_stack/run_whole_stack.sh`

@@ -4,7 +4,7 @@ A device plugin on each node advertises the accelerators as *extended
 resources*: ``nvidia.com/gpu`` (NVIDIA device plugin), ``aws.amazon.com/neuron``
 and ``aws.amazon.com/neuroncore`` (Neuron device plugin), and
 ``vpc.amazonaws.com/efa`` (EFA device plugin). The counts come straight from
-``ec2:DescribeInstanceTypes``, which the laptop emulator also answers.
+``ec2:DescribeInstanceTypes``.
 """
 
 from __future__ import annotations

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Panel 2 -- "I am not SSH-ing into them one at a time."
 #
-# One command from the laptop; the stack places every process.
-#   ./submit.sh                                   # laptop stack, or a local Ray started here
+# One command from your machine; the cluster places every process.
+#   ./submit.sh                                   # a local Ray, started here if none is running
 #   RAY_ADDRESS=http://127.0.0.1:8265 ./submit.sh # any Ray job server, e.g. after
 #     kubectl port-forward svc/<raycluster>-head-svc 8265:8265
 set -euo pipefail

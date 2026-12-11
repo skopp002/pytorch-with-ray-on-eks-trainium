@@ -8,27 +8,24 @@ output_root: usecases/pytorch-with-ray-on-eks-trainium   # the agent may write O
 spec_dir: usecases/pytorch-with-ray-on-eks-trainium/specs  # one spec per panel: the agent's source of truth
 issue_param: panel                                         # issue field -> specs/<panel>-*.md
 scope:                                                     # a panel-07 issue may touch only these
-  per_panel: ["panels/{panel}_*/**", "tests/test_panels.py", "specs/{panel}-*.md"]
-  shared: ["comic/**", "tools/**", "README.md", "emulator-who-really-runs-your-training-job.ipynb",
-           "who-really-runs-your-training-job.ipynb"]
+  per_panel: ["panels/{panel}_*/**", "tests/test_offline.py", "specs/{panel}-*.md"]
+  shared: ["comic/**", "tools/**", "README.md", "who-really-runs-your-training-job.ipynb"]
   never: [".state/**", ".venv/**", "../../docs/misc/**"]
 
 test_env:
   python: "3.12"
   requirements: usecases/pytorch-with-ray-on-eks-trainium/requirements.txt
-  setup: ["python -m comic.laptop up"]                    # AWS emulator + 3-node Ray; no AWS account needed
+  setup: []                                                # nothing to start: every check is offline
 verify:                                                    # must pass after every change; must not regress
   - {cmd: "python -m pytest -q tests/test_offline.py", cwd: "usecases/pytorch-with-ray-on-eks-trainium"}
-  - {cmd: "python -m pytest -q tests/test_panels.py",  cwd: "usecases/pytorch-with-ray-on-eks-trainium"}
-  - {cmd: "python -m pytest -q tests/test_realaws_offline.py tests/test_emulator_fidelity.py", cwd: "usecases/pytorch-with-ray-on-eks-trainium"}
-  - {cmd: "python tools/build_notebook.py --execute",  cwd: "usecases/pytorch-with-ray-on-eks-trainium", when: notebook}
+  - {cmd: "python -m pytest -q tests/test_realaws_offline.py", cwd: "usecases/pytorch-with-ray-on-eks-trainium"}
   - {cmd: "python tools/build_real_notebook.py",       cwd: "usecases/pytorch-with-ray-on-eks-trainium", when: notebook}
-  # the agent never runs the real-AWS notebook: it creates billable resources (human-only)
+  # the panels run only on real AWS, through the notebook: billable, so a person runs it, never the agent
 budget_usd: 15
 max_files_per_subtask: 4
 
 context:                                                   # fetched by the orchestrator, not the model
-  pinned_versions: {python: "3.12", torch: "2.15.0", ray: "2.60.1", kuberay: "1.4.0", moto: "5.2.6",
+  pinned_versions: {python: "3.12", torch: "2.15.0", ray: "2.60.1", kuberay: "1.4.0",
                     eks: "1.36", neuron_sdk: "2.33.0"}
   docs:
     - aws: "https://docs.aws.amazon.com/eks/latest/userguide/clusters.html"

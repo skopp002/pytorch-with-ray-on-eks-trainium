@@ -13,6 +13,6 @@ A decoder-only LLM is a token embedding, a stack of N transformer blocks (each s
 
 ## Acceptance
 - **Must demonstrate:** FSDP2 shards parameters across ranks; one lost rank blocks every survivor in the collective, then the job dies.
-- **Proven by:** `tests/test_panels.py::test_06_fsdp_shards_across_ranks`, `tests/test_panels.py::test_06b_one_lost_rank_kills_the_job`
-- **Runs on the laptop stack:** yes
+- **Checked offline by:** `tests/test_offline.py`, `tests/test_realaws_offline.py` (manifests vs CRD/eksctl schemas, no AWS)
+- **On real AWS** (the real-AWS notebook; a person runs it, never the agent): GPU panel: not yet run on AWS (needs ENABLE_GPU=True)
 - **Files:** `panels/06_pytorch_wants_to_do_science/fsdp_torchrun.py`

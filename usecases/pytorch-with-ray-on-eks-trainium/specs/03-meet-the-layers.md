@@ -15,6 +15,6 @@ The layers, their official logos, and the single job each one owns. The rest of 
 
 ## Acceptance
 - **Must demonstrate:** Kubernetes reports device counts, PyTorch the model, Ray the workers; each knows only its own.
-- **Proven by:** `tests/test_panels.py::test_03_each_layer_answers_its_own_question`
-- **Runs on the laptop stack:** yes
+- **Checked offline by:** `tests/test_offline.py`, `tests/test_realaws_offline.py` (manifests vs CRD/eksctl schemas, no AWS)
+- **On real AWS** (the real-AWS notebook; a person runs it, never the agent): Trainium half passed (2026-12-08); CUDA half not yet run
 - **Files:** `panels/03_meet_the_layers/who_owns_what.py`
