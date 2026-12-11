@@ -41,8 +41,24 @@ BEGIN_PLAN
 END_PLAN"""
 
 
+class GitError(subprocess.CalledProcessError):
+    """A failed git command whose message includes what git said (CalledProcessError's own doesn't)."""
+
+    def __str__(self) -> str:
+        return f"{super().__str__()}: {(self.stderr or '').strip()[-500:]}"
+
+
+# Sub-task sessions run in parallel, but the git steps that write the SHARED repository (registering a
+# worktree, committing into the common object store) take one at a time: older git (2.39 on Debian
+# bookworm) can fail a concurrent `worktree add` with exit 128. These steps take milliseconds.
+_SHARED_REPO = threading.Lock()
+
+
 def _git(repo: str, *args: str) -> str:
-    return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True).stdout
+    proc = subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True)
+    if proc.returncode:
+        raise GitError(proc.returncode, ["git", *args], proc.stdout, proc.stderr)
+    return proc.stdout
 
 
 def parse_plan(text: str, may_write: Callable[[str], bool]) -> List[Dict[str, Any]]:
@@ -143,7 +159,8 @@ def run(repo: str, *, base_prompt: str, system_append: str, max_turns: int,
                                    "status": "error", "commit": None}
             results[task["id"]] = rec
             try:
-                _git(repo, "worktree", "add", "-q", "--detach", path, start)
+                with _SHARED_REPO:
+                    _git(repo, "worktree", "add", "-q", "--detach", path, start)
                 allowed = may_write if task["files"] is None else \
                     (lambda p, fs=set(task["files"]): may_write(p) and p in fs)
                 res = make_runner(path, allowed, runner_env).run(
@@ -154,8 +171,9 @@ def run(repo: str, *, base_prompt: str, system_append: str, max_turns: int,
                 if not _git(path, "diff", "--cached", "--name-only", start).strip():
                     rec["status"] = "no_changes"
                     return
-                _git(path, *IDENT, "commit", "-q", "-m",
-                     f"{task['title']}\n\nSub-task {task['id']} of the board agent's plan.")
+                with _SHARED_REPO:
+                    _git(path, *IDENT, "commit", "-q", "-m",
+                         f"{task['title']}\n\nSub-task {task['id']} of the board agent's plan.")
                 rec["commit"] = _git(path, "rev-parse", "HEAD").strip()
                 rec["status"] = "done" if res.ok else "done_unverified"
             except Exception as exc:  # noqa: BLE001 - one sub-task failing doesn't stop the others
