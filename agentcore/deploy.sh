@@ -36,6 +36,7 @@ ACCOUNT="" REGION="us-west-2" BRIDGE_ROLE="gitlab-ci-agent-bridge" GITHUB_REPO="
 NAME="board-agent" RUNTIME_NAME="board_agent" REVIEWER_NAME="board_reviewer"
 REVIEW_MODEL="global.anthropic.claude-opus-5-5"
 FALLBACK_MODEL=""
+BRIDGE_SESSION_SECONDS=14400   # CI role max session (4h); see step 7
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --account) ACCOUNT="$2"; shift 2;;
@@ -219,6 +220,11 @@ elif [[ -n "$GITLAB_PROJECT_PATH" ]]; then
   ensure_role "$BRIDGE_ROLE" bridge-trust-gitlab.json board-agent-bridge bridge-policy.json
 else
   echo "!! role $BRIDGE_ROLE not found: re-run with --gitlab-project <group>/<project> (SETUP.md, step 3)" >&2
+fi
+# Headroom for the GitHub OIDC role (4 h). The GitLab vendor's session is role-chained, which STS caps at 1 h
+# whatever this says; there the bridge's wait budget (BRIDGE_BUDGET_MINUTES, 45) parks long jobs instead.
+if aws iam get-role --role-name "$BRIDGE_ROLE" >/dev/null 2>&1; then
+  do_ aws iam update-role --role-name "$BRIDGE_ROLE" --max-session-duration "$BRIDGE_SESSION_SECONDS"
 fi
 
 cat <<EOF

@@ -297,3 +297,12 @@ def test_repair_gives_up_when_the_model_changes_nothing(tmp_path, monkeypatch):
     with pytest.raises(worker.VenvError, match="No matching distribution"):
         worker.ensure_venv_repaired(repo, uc, [], Idle, repairs)
     assert len(repairs) == 1 and not repairs[0]["changed"]
+
+
+def test_git_errors_carry_what_git_said(tmp_path):
+    import subprocess
+
+    import orchestrator
+    with pytest.raises(subprocess.CalledProcessError) as err:       # still a CalledProcessError for callers
+        orchestrator._git(str(tmp_path), "rev-parse", "--verify", "no-such-ref")
+    assert "exit status 128" in str(err.value) and "fatal" in str(err.value)
