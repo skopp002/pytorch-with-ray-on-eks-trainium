@@ -105,11 +105,16 @@ class FakeScm:
 
 
 class FakeAws:
-    """Answers per job mode (read from the uploaded job.json). Coder jobs return the next patch."""
+    """Answers per job mode (read from the uploaded job.json). Coder jobs return the next patch.
 
-    def __init__(self, *patches, status="changes", route=None, reviews=()):
+    ``slow`` = {mode: n}: the next n waits for that mode time out (the job is still running), as at the end of a
+    CI job's budget. ``expire`` = {mode: n}: those waits fail with ExpiredToken instead.
+    """
+
+    def __init__(self, *patches, status="changes", route=None, reviews=(), slow=None, expire=None):
         self.patches, self.status, self.route, self.reviews = list(patches), status, route, list(reviews)
-        self.uploaded, self.invoked, self.jobs = {}, [], []
+        self.uploaded, self.invoked, self.jobs, self.objects = {}, [], [], {}
+        self.slow, self.expire, self.inflight = dict(slow or {}), dict(expire or {}), set()
 
     def upload(self, local, key):
         self.uploaded[key] = open(local, "rb").read()
@@ -124,16 +129,40 @@ class FakeAws:
         self.invoked.append({**payload, "arn": arn})
         return {"status": "accepted"}
 
-    def wait_result(self, key, minutes):
-        mode = self.jobs[-1]["mode"]
+    def put_json(self, key, obj):
+        self.objects[key] = json.loads(json.dumps(obj))
+
+    def get_json(self, key):
+        return self.objects[key]
+
+    def list_keys(self, prefix):
+        return sorted(k for k in self.objects if k.startswith(prefix))
+
+    def wait_result(self, key, seconds):
+        job = json.loads(self.uploaded[f"agent-jobs/{key.split('/')[1]}/input/job.json"])
+        mode = job["mode"]
+        if self.expire.get(mode):
+            self.expire[mode] -= 1
+            from botocore.exceptions import ClientError
+            raise ClientError({"Error": {"Code": "ExpiredToken", "Message": "The provided token has expired."}},
+                              "GetObject")
+        if self.slow.get(mode):
+            self.slow[mode] -= 1
+            raise TimeoutError(key)
+        if key in self.objects:                  # the same result, however often it is read
+            return self.objects[key]
         if mode == "classify":
-            return {"status": "classified", **self.route}
-        if mode == "review":
-            return {"status": "reviewed", "model": "opus", **self.reviews.pop(0)}
-        uc = (self.jobs[-1].get("labels") or ["usecase:demo-app"])[0].split(":", 1)[1]
-        return {"status": self.status, "files": ["a.txt"], "summary": "did it", "usecase": uc,
-                "commits": ["Add train step log", "Add eval script"],
-                "verify": [{"cmd": "pytest", "rc": 0 if self.status == "changes" else 1, "seconds": 1, "tail": "boom"}]}
+            out = {"status": "classified", **self.route}
+        elif mode == "review":
+            out = {"status": "reviewed", "model": "opus", **self.reviews.pop(0)}
+        else:
+            uc = (job.get("labels") or ["usecase:demo-app"])[0].split(":", 1)[1]
+            out = {"status": self.status, "files": ["a.txt"], "summary": "did it", "usecase": uc,
+                   "commits": ["Add train step log", "Add eval script"],
+                   "verify": [{"cmd": "pytest", "rc": 0 if self.status == "changes" else 1, "seconds": 1,
+                               "tail": "boom"}]}
+        self.objects[key] = out
+        return out
 
 
 def patch(path, old, new):
@@ -549,11 +578,11 @@ def test_result_not_written_yet_is_waited_for_even_as_access_denied(monkeypatch)
 
     aws = object.__new__(board_poll.Aws)
     aws.s3, aws.bucket = S3(), "b"
-    assert aws.wait_result("agent-jobs/x/output/result.json", 1) == {"status": "changes"} and S3.calls == 3
+    assert aws.wait_result("agent-jobs/x/output/result.json", 60) == {"status": "changes"} and S3.calls == 3
     S3.get_object = lambda self, Bucket, Key: (_ for _ in ()).throw(
         ClientError({"Error": {"Code": "InvalidBucketName"}}, "GetObject"))
     with pytest.raises(ClientError):
-        aws.wait_result("k", 1)
+        aws.wait_result("k", 60)
 
 
 def test_mr_flags_code_written_by_the_test_fallback():
@@ -580,3 +609,122 @@ def test_fallback_is_off_when_the_ci_variable_is_unset(repo):
     aws = FakeAws(patch("a.txt", "one", "two"))
     board_poll.run_issue(FakeScm(origin), ISSUE, aws)
     assert all("fallback_model" not in j for j in aws.jobs)
+
+
+# ---------------------------------------------------------------- long jobs: park, then the next pipeline resumes
+
+class BoardScm(FakeScm):
+    """FakeScm with a board: ``todo`` is what candidates() returns on the next pipeline."""
+
+    def __init__(self, origin, todo=()):
+        super().__init__(origin)
+        self.todo = list(todo)
+
+    def candidates(self):
+        todo, self.todo = self.todo, []
+        return todo
+
+
+def pipeline(monkeypatch, scm, aws):
+    """One scheduled CI job: fresh process state (budget, inflight set), same S3 and SCM."""
+    monkeypatch.setattr(board_poll, "provider", lambda: scm)
+    monkeypatch.setattr(board_poll, "Aws", lambda: aws)
+    monkeypatch.setattr(board_poll, "STARTED", board_poll.time.time())
+    aws.inflight = set()
+    return board_poll.main()
+
+
+def inflight(aws, n=3):
+    return aws.objects.get(f"{board_poll.INFLIGHT}/{n}.json")
+
+
+def test_coder_job_past_the_budget_is_parked_then_finished_by_the_next_pipeline(repo, monkeypatch):
+    origin, _ = repo
+    scm = BoardScm(origin, [ISSUE])
+    aws = FakeAws(patch("a.txt", "one", "two"), slow={"issue": 1})
+    assert pipeline(monkeypatch, scm, aws) == 0                            # parked is not a failure
+    rec = inflight(aws)
+    assert rec["stage"] == "coder" and rec["job_id"] == aws.invoked[0]["job_id"] and not rec.get("done")
+    assert not scm.mrs and not any("Agent Failed" in add for _, add, _ in scm.labels)
+    assert any("Still running" in body for _, body in scm.comments)
+
+    assert pipeline(monkeypatch, scm, aws) == 0                            # board is empty: resumes the record
+    assert len(aws.invoked) == 1                                           # nothing submitted twice
+    assert origin_git(origin, "show", "agent/3-demo-app:a.txt") == "two\n" and "agent/3-demo-app" in scm.mrs
+    assert scm.labels[-1] == (3, ("Agent Review",), ("Agent Running", "In Progress"))
+    assert inflight(aws)["done"] is True
+    assert sum("Still running" in body for _, body in scm.comments) == 1   # said once
+
+
+def test_resumed_job_applies_on_the_commit_it_started_from(repo, monkeypatch):
+    origin, work = repo
+    scm = BoardScm(origin, [ISSUE])
+    aws = FakeAws(patch("a.txt", "one", "two"), slow={"issue": 1})
+    pipeline(monkeypatch, scm, aws)
+    started_from = inflight(aws)["ref_sha"]
+    (work / "b.txt").write_text("someone else\n")                          # main moves meanwhile
+    sh("git", "add", "-A", cwd=work)
+    sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "other", cwd=work)
+    sh("git", "push", "-q", "origin", "HEAD:main", cwd=work)
+    pipeline(monkeypatch, scm, aws)
+    assert origin_git(origin, "rev-parse", "agent/3-demo-app~1").strip() == started_from
+
+
+def test_parked_review_and_review_fix_resume_to_a_merge(repo, monkeypatch):
+    origin, _ = repo
+    monkeypatch.setenv("REVIEWER_RUNTIME_ARN", "arn:reviewer")
+    monkeypatch.setenv("AUTO_MERGE", "1")
+    scm = BoardScm(origin, [ISSUE])
+    aws = FakeAws(patch("a.txt", "one", "two"), patch("t.txt", None, "test"), reviews=[CHANGES, APPROVE],
+                  slow={"review": 1, "fix": 1})
+    pipeline(monkeypatch, scm, aws)
+    assert inflight(aws)["stage"] == "review" and "agent/3-demo-app" in scm.mrs
+    pipeline(monkeypatch, scm, aws)
+    assert inflight(aws)["stage"] == "review_fix" and inflight(aws)["round"] == 1
+    pipeline(monkeypatch, scm, aws)
+    assert [j["mode"] for j in aws.jobs] == ["issue", "review", "fix", "review"]
+    head = origin_git(origin, "rev-parse", "agent/3-demo-app").strip()
+    assert scm.merged == [(10, head)] and inflight(aws)["done"] is True
+    assert origin_git(origin, "show", "agent/3-demo-app:t.txt") == "test\n"
+
+
+def test_expired_aws_session_parks_instead_of_failing(repo, monkeypatch):
+    origin, _ = repo
+    monkeypatch.setenv("REVIEWER_RUNTIME_ARN", "arn:reviewer")
+    scm = BoardScm(origin, [ISSUE])
+    aws = FakeAws(patch("a.txt", "one", "two"), patch("t.txt", None, "test"), reviews=[CHANGES, APPROVE],
+                  expire={"fix": 1})
+    assert pipeline(monkeypatch, scm, aws) == 0
+    assert inflight(aws)["stage"] == "review_fix"
+    assert not any("couldn't address the review" in n for n in scm.notes)
+    pipeline(monkeypatch, scm, aws)
+    assert origin_git(origin, "show", "agent/3-demo-app:t.txt") == "test\n"
+
+
+def test_parked_job_past_its_own_limit_fails_clearly(repo, monkeypatch):
+    origin, _ = repo
+    scm = BoardScm(origin, [ISSUE])
+    aws = FakeAws(patch("a.txt", "one", "two"), slow={"issue": 9})
+    pipeline(monkeypatch, scm, aws)
+    monkeypatch.setenv("AGENT_WAIT_MINUTES", "0")
+    assert pipeline(monkeypatch, scm, aws) == 1
+    assert "no result after 0 min" in scm.comments[-1][1] and "earlier pipeline" in scm.comments[-1][1]
+    assert scm.labels[-1] == (3, ("Agent Failed",), ("Agent Running", "In Progress"))
+    assert inflight(aws)["done"] is True
+
+
+def test_a_parked_issue_takes_no_new_fix(repo, monkeypatch):
+    origin, _ = repo
+    scm = BoardScm(origin, [ISSUE])
+    aws = FakeAws(patch("a.txt", "one", "two"), slow={"issue": 2})
+    pipeline(monkeypatch, scm, aws)
+    monkeypatch.setattr(board_poll, "pending_fixes", lambda s: [{"issue": 3, "number": 10, "ask": "x"}])
+    monkeypatch.setattr(board_poll, "run_fix", lambda *a: pytest.fail("ran a /fix on a parked issue"))
+    assert pipeline(monkeypatch, scm, aws) == 0
+
+
+def test_expired_token_is_named_in_comments():
+    from botocore.exceptions import ClientError
+    exc = ClientError({"Error": {"Code": "ExpiredToken", "Message": "The provided token has expired."}}, "GetObject")
+    assert "AWS session expired" in board_poll.explain(exc)
+    assert board_poll.explain(RuntimeError("boom")) == "boom"

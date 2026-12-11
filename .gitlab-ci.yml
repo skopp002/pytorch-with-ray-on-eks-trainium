@@ -53,12 +53,13 @@ board-agent:
   resource_group: board-agent        # one poll at a time, so an issue is never picked up twice
   variables:
     GIT_DEPTH: "0"
+    BRIDGE_BUDGET_MINUTES: "45"      # waits per CI job; a longer runtime job is parked, the next pipeline resumes it
     AUTO_MERGE: "1"                  # on; set "0" (CI/CD, schedule or run variable) to turn it off
     ERGO_FALLBACK_MODEL: ""          # off (Ergo only). TEST ONLY: a CI/CD, schedule or run variable overrides it
   script:
     - pip install -q "boto3>=1.40"
     - python3 ci/board_poll.py
-  timeout: 100m
+  timeout: 60m                       # the AWS session (role-chained) lasts 1 h anyway
 
 scoreboard:
   image: public.ecr.aws/docker/library/python:3.12-bookworm   # has git; no AWS needed

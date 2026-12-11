@@ -25,7 +25,10 @@ Environment (both platforms):
   TRIGGER_LABEL / REVIEW_LABEL / RUNNING_LABEL / FAILED_LABEL
                        default "In Progress" / "Agent Review" / "Agent Running" / "Agent Failed"
   AGENT_MAX_JOBS       issues started per run, default 1
-  AGENT_WAIT_MINUTES   how long to wait for the runtime, default 80
+  AGENT_WAIT_MINUTES   how long one runtime job may take, default 80 (counted from its start, across pipelines)
+  BRIDGE_BUDGET_MINUTES how long ONE CI job waits, default 45. GitLab's AWS session is role-chained and lasts
+                       1 h, so a longer job would end in ExpiredToken. A job still running at the budget is
+                       parked (agent-jobs/inflight/<issue>.json) and the next scheduled pipeline picks it up.
   ISSUE_NUMBER         run exactly this issue (manual trigger), skipping the board scan
   REVIEWER_RUNTIME_ARN the Claude Opus 5.5 reviewer runtime; when set, every agent MR/PR is reviewed
   REVIEW_ROUNDS        review -> Ergo fix rounds before handing to a human, default 2
@@ -489,8 +492,103 @@ def new_job_id(n: int, kind: str = "") -> str:
     return f"{n}{kind}-{env('CI_PIPELINE_ID') or env('GITHUB_RUN_ID') or 'local'}-{uuid.uuid4().hex[:8]}"
 
 
-def dispatch(aws, job_id: str, ref: str, job: Dict, arn: str = "") -> Dict:
-    """Snapshot ``ref`` + ``job`` to S3, invoke a runtime (default: the coder), wait for result.json."""
+# --------------------------------------------------------------------------- waits that survive the CI job
+
+STARTED = time.time()
+INFLIGHT = "agent-jobs/inflight"
+
+
+class Pending(BaseException):
+    """The CI job stops waiting; the runtime job goes on and the next pipeline picks up its result.
+
+    A BaseException, so the ``except Exception`` blocks that report failures let it through: it isn't one.
+    """
+
+    def __init__(self, job_id: str, why: str, first: bool) -> None:
+        super().__init__(f"{job_id}: {why}")
+        self.job_id, self.why, self.first = job_id, why, first
+
+
+def budget_left() -> float:
+    """Seconds this CI job may still spend waiting for runtime jobs."""
+    return STARTED + float(env("BRIDGE_BUDGET_MINUTES", "45")) * 60 - time.time()
+
+
+def session_expired(exc: BaseException) -> bool:
+    code = (getattr(exc, "response", None) or {}).get("Error", {}).get("Code", "")
+    return code in ("ExpiredToken", "ExpiredTokenException", "RequestExpired") or "ExpiredToken" in str(exc)
+
+
+def explain(exc: BaseException) -> str:
+    """The error for a comment, with its real name when the CI job's AWS session ran out."""
+    if session_expired(exc):
+        return (f"the CI job's AWS session expired (GitLab's credential vendor gives 1 h): {exc}\n"
+                f"Lower BRIDGE_BUDGET_MINUTES if this repeats.")
+    return str(exc)
+
+
+def park(aws, n: int, record: Dict) -> None:
+    """Where to continue issue ``n`` once ``record['job_id']`` is done. Written BEFORE waiting: when the
+    session has expired, nothing can be written any more."""
+    aws.put_json(f"{INFLIGHT}/{n}.json", {**record, "issue": n, "parked": now()})
+    aws.inflight.add(n)
+
+
+def settle(aws, n: int) -> None:
+    """Issue ``n``'s flow ended (done or failed): the next pipeline has nothing to pick up."""
+    if n in aws.inflight:
+        try:
+            aws.put_json(f"{INFLIGHT}/{n}.json", {"issue": n, "done": True, "settled": now()})
+            aws.inflight.discard(n)
+        except Exception as exc:  # noqa: BLE001 - the next pipeline then resumes once more, harmlessly
+            log(f"#{n}: couldn't clear its inflight record: {explain(exc)[:300]}")
+
+
+def parked_flows(aws) -> List[Dict]:
+    out = []
+    for key in aws.list_keys(f"{INFLIGHT}/"):
+        try:
+            rec = aws.get_json(key)
+        except Exception as exc:  # noqa: BLE001
+            log(f"{key}: unreadable ({str(exc)[:200]})")
+            continue
+        if not rec.get("done"):
+            out.append(rec)
+    return sorted(out, key=lambda r: r.get("submitted", 0))
+
+
+def collect(aws, job_id: str, submitted: float, parkable: bool, first: bool = True) -> Dict:
+    """result.json of ``job_id``. Raises Pending when this CI job's budget (or AWS session) ends first."""
+    minutes = int(env("AGENT_WAIT_MINUTES", "80"))
+    job_left = submitted + minutes * 60 - time.time()
+    budget = budget_left() if parkable else job_left
+    try:
+        result = aws.wait_result(f"agent-jobs/{job_id}/output/result.json", max(0.0, min(job_left, budget)))
+    except TimeoutError:
+        if parkable and budget < job_left:
+            raise Pending(job_id, "still running at this CI job's wait budget", first) from None
+        raise RuntimeError(f"no result after {minutes} min (s3://{env('AGENT_JOBS_BUCKET')}/agent-jobs/{job_id}/"
+                           "output/result.json); check the runtime's CloudWatch logs") from None
+    except Exception as exc:
+        if parkable and session_expired(exc):
+            raise Pending(job_id, "the CI job's AWS session expired", first) from None
+        raise
+    log(f"{job_id}: result {result.get('status')}, files={result.get('files')}")
+    return result
+
+
+def local_commit(sha: str, fallback: str) -> str:
+    """``sha`` if this clone has it (the commit a parked job started from), else ``fallback``."""
+    ok = subprocess.run(["git", "cat-file", "-e", f"{sha}^{{commit}}"], capture_output=True).returncode == 0
+    return sha if sha and ok else fallback
+
+
+def dispatch(aws, job_id: str, ref: str, job: Dict, arn: str = "", resume_at: Optional[Dict] = None) -> Dict:
+    """Snapshot ``ref`` + ``job`` to S3, invoke a runtime (default: the coder), wait for result.json.
+
+    With ``resume_at`` (``{"issue": n, "stage": ..., ...}``) the wait may outlive this CI job: the job is parked
+    first, and if it is still running at the budget, Pending is raised and the next pipeline continues there.
+    """
     if not arn and env("ERGO_FALLBACK_MODEL"):   # coder jobs only; test-only fallback, off by default
         job = {**job, "fallback_model": env("ERGO_FALLBACK_MODEL")}
     arn = arn or env("AGENT_RUNTIME_ARN")
@@ -507,9 +605,11 @@ def dispatch(aws, job_id: str, ref: str, job: Dict, arn: str = "") -> Dict:
     log(f"{job_id}: runtime replied {reply}")
     if reply.get("status") not in ("accepted", "already_running"):
         raise RuntimeError(f"runtime refused the job: {reply}")
-    result = aws.wait_result(f"{prefix}/output/result.json", int(env("AGENT_WAIT_MINUTES", "80")))
-    log(f"{job_id}: result {result.get('status')}, files={result.get('files')}")
-    return result
+    submitted = time.time()
+    if resume_at is not None:
+        park(aws, resume_at["issue"], {**resume_at, "job_id": job_id, "submitted": submitted,
+                                       "ref_sha": git("rev-parse", ref).strip()})
+    return collect(aws, job_id, submitted, parkable=resume_at is not None)
 
 
 def apply_result(aws, job_id: str, start_ref: str, branch: str, message: str, scm, *, force: bool) -> str:
@@ -591,13 +691,34 @@ def run_issue(scm, issue: Dict, aws) -> str:
         head = branch_name(n, uc)
         job = {"mode": "issue", "issue_iid": n, "title": issue["title"], "body": issue["body"],
                "labels": labels, "web_url": issue["url"], "base_branch": base, "platform": scm.platform}
-        result = dispatch(aws, job_id, f"origin/{base}", job)
-        attempt["coder"] = coder_stats(result)
-        status = result.get("status")
+        flow = {"flow": "issue", "issue": n, "uc": uc, "head": head, "base": base, "labels": labels,
+                "attempt": attempt}
+        result = dispatch(aws, job_id, f"origin/{base}", job, resume_at={**flow, "stage": "coder"})
+    except Exception as exc:
+        issue_failed(scm, issue, job_id, attempt, uc, head, exc)
+        raise
+    return issue_coded(scm, aws, issue, flow, job_id, result, f"origin/{base}")
+
+
+def issue_failed(scm, issue: Dict, job_id: str, attempt: Dict, uc: Optional[str], head: Optional[str],
+                 exc: BaseException) -> None:
+    n = issue["number"]
+    scm.comment(n, f"🤖 The board agent stopped on job `{job_id}`:\n\n```\n{explain(exc)[:3000]}\n```\n"
+                   f"Move the issue back to **{TRIGGER}** to retry. Run: {scm.run_url()}")
+    scm.relabel(n, [FAILED], [RUNNING, TRIGGER])
+    record(scm, issue, attempt, "failed", usecase=uc, head=head, error=str(exc)[:500])
+
+
+def issue_coded(scm, aws, issue: Dict, flow: Dict, job_id: str, result: Dict, start_ref: str) -> str:
+    """The coder's result is in: its commits on the issue's branch, the MR/PR, then the review loop."""
+    n, uc, head, base, attempt = issue["number"], flow["uc"], flow["head"], flow["base"], flow["attempt"]
+    attempt["coder"] = coder_stats(result)
+    status = result.get("status")
+    try:
         if status not in ("changes", "changes_unverified"):
             raise RuntimeError(no_change_reason(result))
         # A retry of this issue replaces its branch; the MR/PR for the branch is reused.
-        apply_result(aws, job_id, f"origin/{base}", head, f"Resolve #{n}: {issue['title']}"[:250], scm, force=True)
+        apply_result(aws, job_id, start_ref, head, f"Resolve #{n}: {issue['title']}"[:250], scm, force=True)
         link = scm.open_change(head, base, f"Resolve #{n}: {issue['title']}"[:250],
                                mr_body(issue, result, scm.run_url()), draft=status != "changes")
         note = "" if status == "changes" else " Some verify commands failed, so it's a draft. See its description."
@@ -605,14 +726,19 @@ def run_issue(scm, issue: Dict, aws) -> str:
                        f"To ask for changes, comment `{FIX_COMMANDS[0]} <what to change>` on it.")
         scm.relabel(n, [REVIEW], [RUNNING, TRIGGER])
     except Exception as exc:
-        scm.comment(n, f"🤖 The board agent stopped on job `{job_id}`:\n\n```\n{str(exc)[:3000]}\n```\n"
-                       f"Move the issue back to **{TRIGGER}** to retry. Run: {scm.run_url()}")
-        scm.relabel(n, [FAILED], [RUNNING, TRIGGER])
-        record(scm, issue, attempt, "failed", usecase=uc, head=head, error=str(exc)[:500])
+        issue_failed(scm, issue, job_id, attempt, uc, head, exc)
         raise
-    loop = review_loop(scm, aws, {**issue, "labels": labels}, head, base, result, card=attempt)
-    record(scm, issue, attempt, outcome_of(loop, status), usecase=uc, head=head)
-    return link
+    flow = {**flow, "status": status, "link": link}
+    return flow_reviewed(scm, aws, issue, flow, result)
+
+
+def flow_reviewed(scm, aws, issue: Dict, flow: Dict, coder_result: Dict, at: Optional[Dict] = None) -> str:
+    """Review loop, then the scoreboard. Shared by issues, /fix requests and resumed flows."""
+    loop = review_loop(scm, aws, {**issue, "labels": flow["labels"]}, flow["head"], flow["base"], coder_result,
+                       card=flow["attempt"], flow=flow, at=at)
+    record(scm, issue, flow["attempt"], outcome_of(loop, flow.get("status")), usecase=flow.get("uc"),
+           head=flow["head"])
+    return flow["link"]
 
 
 # --------------------------------------------------------------------------- /fix on the agent's MR / PR
@@ -667,7 +793,8 @@ def fix_body(result: Dict, ask: str, run_url: str) -> str:
     return f"Follow-up for: _{ask[:300]}_\n\n{report}"
 
 
-def fix_once(scm, aws, issue: Dict, change: Dict, ask: str, author: str, skip_id: Any = None) -> Dict:
+def fix_once(scm, aws, issue: Dict, change: Dict, ask: str, author: str, skip_id: Any = None,
+             resume_at: Optional[Dict] = None) -> Dict:
     """One coder (Ergo) run on the MR's own branch for ``ask``. Pushes its commits; returns its result."""
     n, number, head = issue["number"], change["number"], change["head"]
     job_id = new_job_id(n, "fix")
@@ -680,13 +807,30 @@ def fix_once(scm, aws, issue: Dict, change: Dict, ask: str, author: str, skip_id
            "change_description": change.get("description", "")[-6000:],
            "review_comments": [{"author": x["author"], "body": x["body"][:2000], "path": x.get("path")}
                                for x in thread]}
-    result = dispatch(aws, job_id, f"origin/{head}", job)
+    park_at = None if resume_at is None else {**resume_at, "ask": ask, "change": _change_ref(change)}
+    result = dispatch(aws, job_id, f"origin/{head}", job, resume_at=park_at)
+    return fix_apply(scm, aws, issue, change, ask, job_id, result, f"origin/{head}")
+
+
+def _change_ref(change: Dict) -> Dict:
+    return {k: change.get(k) for k in ("number", "head", "base", "url", "issues")}
+
+
+def fix_apply(scm, aws, issue: Dict, change: Dict, ask: str, job_id: str, result: Dict, start_ref: str) -> Dict:
+    """A fix job's result is in: push its commits on top of ``start_ref`` (fast-forward only) and say so."""
     if result.get("status") not in ("changes", "changes_unverified"):
         raise RuntimeError(no_change_reason(result))
-    apply_result(aws, job_id, f"origin/{head}", head, f"Address /fix on #{n}: {ask[:150]}", scm, force=False)
-    scm.comment_change(number, f"🤖 Pushed new commit(s) for this request (job `{job_id}`).\n\n"
-                               + fix_body(result, ask, scm.run_url()))
+    apply_result(aws, job_id, start_ref, change["head"], f"Address /fix on #{issue['number']}: {ask[:150]}", scm,
+                 force=False)
+    scm.comment_change(change["number"], f"🤖 Pushed new commit(s) for this request (job `{job_id}`).\n\n"
+                                         + fix_body(result, ask, scm.run_url()))
     return result
+
+
+def fix_failed(scm, issue: Dict, number: int, attempt: Dict, flow: Dict, exc: BaseException) -> None:
+    scm.comment_change(number, f"🤖 The board agent stopped on this `/fix`:\n\n```\n{explain(exc)[:3000]}\n```\n"
+                               f"Comment `/fix ...` again to retry. Run: {scm.run_url()}")
+    record(scm, issue, attempt, "failed", usecase=flow.get("uc"), head=flow["head"], error=str(exc)[:500])
 
 
 def run_fix(scm, fix: Dict, aws) -> str:
@@ -694,17 +838,16 @@ def run_fix(scm, fix: Dict, aws) -> str:
     scm.comment_change(number, f"🤖 Working on this `/fix`. Run: {scm.run_url()} <!-- {FIX_MARK}{c['id']} -->")
     issue = scm.get(n)
     attempt = new_attempt("fix", "", ask=fix["ask"][:300], requested_by=c["author"])
+    flow = {"flow": "fix", "issue": n, "uc": fix.get("usecase"), "head": fix["head"], "base": fix["base"],
+            "labels": issue["labels"], "attempt": attempt, "link": fix["url"]}
     try:
-        result = fix_once(scm, aws, issue, fix, fix["ask"], c["author"], skip_id=c["id"])
+        result = fix_once(scm, aws, issue, fix, fix["ask"], c["author"], skip_id=c["id"],
+                          resume_at={**flow, "stage": "fix"})
         attempt["coder"] = coder_stats(result)
     except Exception as exc:
-        scm.comment_change(number, f"🤖 The board agent stopped on this `/fix`:\n\n```\n{str(exc)[:3000]}\n```\n"
-                                   f"Comment `/fix ...` again to retry. Run: {scm.run_url()}")
-        record(scm, issue, attempt, "failed", usecase=fix.get("usecase"), head=fix["head"], error=str(exc)[:500])
+        fix_failed(scm, issue, number, attempt, flow, exc)
         raise
-    loop = review_loop(scm, aws, issue, fix["head"], fix["base"], result, card=attempt)
-    record(scm, issue, attempt, outcome_of(loop, result.get("status")), usecase=fix.get("usecase"), head=fix["head"])
-    return fix["url"]
+    return flow_reviewed(scm, aws, issue, {**flow, "status": result.get("status")}, result)
 
 
 # --------------------------------------------------------------------------- review (Opus) + auto-merge
@@ -735,7 +878,8 @@ def review_comment(verdict: Dict, round_no: int, sha: str) -> str:
             f"<!-- {REVIEW_MARK}{round_no}:{sha} -->")
 
 
-def review_once(scm, aws, issue: Dict, change: Dict, coder_result: Dict, round_no: int) -> Dict:
+def review_once(scm, aws, issue: Dict, change: Dict, coder_result: Dict, round_no: int,
+                resume_at: Optional[Dict] = None) -> Dict:
     head, base = change["head"], change["base"]
     git("fetch", "--quiet", "origin", f"+refs/heads/{head}:refs/remotes/origin/{head}",
         f"+refs/heads/{base}:refs/remotes/origin/{base}")
@@ -744,8 +888,12 @@ def review_once(scm, aws, issue: Dict, change: Dict, coder_result: Dict, round_n
            "labels": issue["labels"], "web_url": change["url"], "base_branch": base,
            "diff": git("diff", "--binary", f"origin/{base}...origin/{head}")[:400000],
            "coder_verify": coder_result.get("verify") or []}
-    verdict = dispatch(aws, new_job_id(issue["number"], "review"), f"origin/{head}", job,
-                       arn=env("REVIEWER_RUNTIME_ARN"))
+    verdict = dispatch(aws, new_job_id(issue["number"], "review"), sha, job,
+                       arn=env("REVIEWER_RUNTIME_ARN"), resume_at=resume_at)
+    return review_posted(scm, change, verdict, round_no, sha)
+
+
+def review_posted(scm, change: Dict, verdict: Dict, round_no: int, sha: str) -> Dict:
     verdict["sha"] = sha
     if verdict.get("status") != "reviewed":
         verdict = {**verdict, "decision": "error", "summary": f"review failed: {verdict.get('error')}"}
@@ -789,66 +937,95 @@ def hand_conflict_to_human(scm, issue: Dict, change: Dict, files: List[str]) -> 
 
 
 def review_loop(scm, aws, issue: Dict, head: str, base: str, coder_result: Dict,
-                card: Optional[Dict] = None) -> str:
+                card: Optional[Dict] = None, flow: Optional[Dict] = None, at: Optional[Dict] = None) -> str:
     """Opus reviews; on "request_changes" the Ergo coder fixes (up to REVIEW_ROUNDS); on approve, merge.
 
     Auto-merge needs ALL of: AUTO_MERGE=1, Opus approved this exact head commit, the coder's and the
     reviewer's verify runs passed, and the merge is pinned to that sha (a later push blocks it).
+    ``flow`` lets a long wait be parked for the next pipeline; ``at`` continues a parked loop
+    (stage "review" or "review_fix" of round ``at["round"]``, with that job's ``at["result"]``).
     """
-    change = scm.find_change(head)
-    if change and (files := merge_conflicts(change["base"], head)):
-        return hand_conflict_to_human(scm, issue, change, files)
-    if change and CONFLICT in issue["labels"]:
-        scm.relabel(issue["number"], [], [CONFLICT])       # a human resolved it since the last run
-    if not env("REVIEWER_RUNTIME_ARN"):
-        return "no_reviewer"
-    rounds = int(env("REVIEW_ROUNDS", "2"))
     n = issue["number"]
-    for round_no in range(1, rounds + 2):
+    if at is None:
+        change = scm.find_change(head)
+        if change and (files := merge_conflicts(change["base"], head)):
+            return hand_conflict_to_human(scm, issue, change, files)
+        if change and CONFLICT in issue["labels"]:
+            scm.relabel(n, [], [CONFLICT])       # a human resolved it since the last run
+        if not env("REVIEWER_RUNTIME_ARN"):
+            return "no_reviewer"
+    rounds = int(env("REVIEW_ROUNDS", "2"))
+
+    def here(stage: str, round_no: int) -> Optional[Dict]:
+        if flow is None:
+            return None
+        return {**flow, "stage": stage, "round": round_no, "attempt": card,
+                "coder_result": {"status": coder_result.get("status"), "verify": coder_result.get("verify") or []}}
+
+    round_no = at["round"] if at else 1
+    while round_no <= rounds + 1:
         change = scm.find_change(head)
         if not change:
             return "no_change_request"
-        if round_no > 1 and (files := merge_conflicts(change["base"], head)):   # base moved meanwhile
-            return hand_conflict_to_human(scm, issue, change, files)
+        resumed = at["stage"] if at else ""
+        if resumed != "review_fix":
+            if round_no > 1 and not resumed and (files := merge_conflicts(change["base"], head)):   # base moved
+                return hand_conflict_to_human(scm, issue, change, files)
+            try:
+                if resumed == "review":
+                    verdict = review_posted(scm, change, at["result"], round_no, at["ref_sha"])
+                else:
+                    verdict = review_once(scm, aws, issue, change, coder_result, round_no,
+                                          resume_at=here("review", round_no))
+            except Exception as exc:  # noqa: BLE001 - leave it to a human
+                scm.comment_change(change["number"], f"🤖 Review failed: `{explain(exc)[:500]}`. "
+                                                     "A human needs to review.")
+                return "review_error"
+            if card is not None:
+                card["reviews"].append(review_stats(verdict, round_no))
+            decision = verdict.get("decision")
+            if decision == "approve":
+                return _approved(scm, issue, change, head, verdict, coder_result, round_no)
+            if decision != "request_changes" or round_no > rounds:
+                scm.comment_change(change["number"], f"🤖 Still not approved after {rounds} fix round(s): a human "
+                                                     f"needs to look. Comment `/fix ...` to send the agent back in.")
+                return "needs_human"
         try:
-            verdict = review_once(scm, aws, issue, change, coder_result, round_no)
-        except Exception as exc:  # noqa: BLE001 - leave it to a human
-            scm.comment_change(change["number"], f"🤖 Review failed: `{str(exc)[:500]}`. A human needs to review.")
-            return "review_error"
-        if card is not None:
-            card["reviews"].append(review_stats(verdict, round_no))
-        decision = verdict.get("decision")
-        if decision == "approve":
-            verified = coder_result.get("status") == "changes" and all(v["rc"] == 0 for v in verdict.get("verify") or [])
-            if auto_merge_enabled() and verified:
-                try:
-                    scm.mark_ready(change["number"])
-                    scm.merge(change["number"], verdict["sha"])
-                except Exception as exc:  # noqa: BLE001 - e.g. protected branch, pipeline still running
-                    if files := merge_conflicts(change["base"], head):   # the base moved after the review
-                        return hand_conflict_to_human(scm, issue, change, files)
-                    scm.comment_change(change["number"], f"🤖 Approved, but auto-merge failed: `{str(exc)[:500]}`")
-                    return "approved_not_merged"
-                for i in change.get("issues") or [n]:
-                    scm.comment(i, f"🤖 Merged {change['url']} after Claude Opus 5.5 approved it (round {round_no}).")
-                    scm.relabel(i, [], [REVIEW])
-                return "merged"
-            why = "AUTO_MERGE is off" if not auto_merge_enabled() else "some verify commands didn't pass"
-            scm.comment_change(change["number"], f"🤖 Approved by the reviewer; not merged automatically ({why}).")
-            return "approved"
-        if decision != "request_changes" or round_no > rounds:
-            scm.comment_change(change["number"], f"🤖 Still not approved after {rounds} fix round(s): a human needs to "
-                                                 f"look. Comment `/fix ...` to send the agent back in.")
-            return "needs_human"
-        ask = _findings_as_request(verdict)
-        try:
-            coder_result = fix_once(scm, aws, issue, change, ask, author="reviewer (Claude Opus 5.5)")
+            if resumed == "review_fix":
+                coder_result = fix_apply(scm, aws, issue, change, at["ask"], at["job_id"], at["result"],
+                                         local_commit(at["ref_sha"], f"origin/{head}"))
+            else:
+                coder_result = fix_once(scm, aws, issue, change, _findings_as_request(verdict),
+                                        author="reviewer (Claude Opus 5.5)", resume_at=here("review_fix", round_no))
             if card is not None:
                 card["fixes"].append(coder_stats(coder_result))
         except Exception as exc:  # noqa: BLE001
-            scm.comment_change(change["number"], f"🤖 The coder couldn't address the review: `{str(exc)[:500]}`")
+            scm.comment_change(change["number"], f"🤖 The coder couldn't address the review: `{explain(exc)[:500]}`")
             return "fix_failed"
+        at = None
+        round_no += 1
     return "needs_human"
+
+
+def _approved(scm, issue: Dict, change: Dict, head: str, verdict: Dict, coder_result: Dict, round_no: int) -> str:
+    n = issue["number"]
+    verified = coder_result.get("status") == "changes" and all(v["rc"] == 0 for v in verdict.get("verify") or [])
+    if auto_merge_enabled() and verified:
+        try:
+            scm.mark_ready(change["number"])
+            scm.merge(change["number"], verdict["sha"])
+        except Exception as exc:  # noqa: BLE001 - e.g. protected branch, pipeline still running
+            if files := merge_conflicts(change["base"], head):   # the base moved after the review
+                return hand_conflict_to_human(scm, issue, change, files)
+            scm.comment_change(change["number"], f"🤖 Approved, but auto-merge failed: `{str(exc)[:500]}`")
+            return "approved_not_merged"
+        for i in change.get("issues") or [n]:
+            scm.comment(i, f"🤖 Merged {change['url']} after Claude Opus 5.5 approved it (round {round_no}).")
+            scm.relabel(i, [], [REVIEW])
+        return "merged"
+    why = "AUTO_MERGE is off" if not auto_merge_enabled() else "some verify commands didn't pass"
+    scm.comment_change(change["number"], f"🤖 Approved by the reviewer; not merged automatically ({why}).")
+    return "approved"
 
 
 def _findings_as_request(verdict: Dict) -> str:
@@ -1001,6 +1178,18 @@ class Aws:
             raise SystemExit("AGENT_JOBS_BUCKET and AGENT_RUNTIME_ARN are required (outputs of agentcore/deploy.sh)")
         self.s3 = boto3.client("s3", region_name=region)
         self.ac = boto3.client("bedrock-agentcore", region_name=region)
+        self.inflight: set = set()        # issues whose flow has an inflight record (see park)
+
+    def put_json(self, key: str, obj: Dict) -> None:
+        self.s3.put_object(Bucket=self.bucket, Key=key, Body=json.dumps(obj).encode(),
+                           ContentType="application/json")
+
+    def get_json(self, key: str) -> Dict:
+        return json.loads(self.s3.get_object(Bucket=self.bucket, Key=key)["Body"].read())
+
+    def list_keys(self, prefix: str) -> List[str]:
+        pages = self.s3.get_paginator("list_objects_v2").paginate(Bucket=self.bucket, Prefix=prefix)
+        return [o["Key"] for page in pages for o in page.get("Contents") or []]
 
     def upload(self, local: str, key: str) -> None:
         self.s3.upload_file(local, self.bucket, key)
@@ -1018,22 +1207,78 @@ class Aws:
         except ValueError:
             return {"status": "unparsed", "raw": body[:300].decode(errors="replace")}
 
-    def wait_result(self, key: str, minutes: int) -> Dict:
+    def wait_result(self, key: str, seconds: float) -> Dict:
+        """result.json once it exists; TimeoutError after ``seconds`` (0 = look once)."""
         from botocore.exceptions import ClientError
-        deadline = time.time() + minutes * 60
-        while time.time() < deadline:
+        deadline = time.time() + seconds
+        while True:
             try:
                 obj = self.s3.get_object(Bucket=self.bucket, Key=key)
                 return json.loads(obj["Body"].read())
             except self.s3.exceptions.NoSuchKey:
-                time.sleep(20)
+                pass
             except ClientError as exc:
                 # Without s3:ListBucket, S3 answers "not written yet" with AccessDenied, not NoSuchKey.
                 if exc.response.get("Error", {}).get("Code") not in ("AccessDenied", "403"):
                     raise
-                time.sleep(20)
-        raise RuntimeError(f"no result after {minutes} min (s3://{self.bucket}/{key}); "
-                           "check the runtime's CloudWatch logs")
+            if time.time() >= deadline:
+                raise TimeoutError(key)
+            time.sleep(max(0.0, min(20.0, deadline - time.time())))
+
+
+def resume(scm, aws, rec: Dict) -> str:
+    """Continue a flow an earlier pipeline parked: collect its job's result, then do what came next."""
+    n, stage, job_id = rec["issue"], rec["stage"], rec["job_id"]
+    aws.inflight.add(n)
+    log(f"#{n}: resuming at {stage} (job {job_id})")
+    issue = scm.get(n)
+    try:
+        result = collect(aws, job_id, rec["submitted"], parkable=True, first=False)
+    except Exception as exc:
+        where = scm.comment if stage == "coder" else (lambda _n, body: scm.comment_change(
+            (rec.get("change") or scm.find_change(rec["head"]) or {"number": n})["number"], body))
+        where(n, f"🤖 The board agent gave up on job `{job_id}` ({stage}, started by an earlier pipeline):"
+                 f"\n\n```\n{explain(exc)[:3000]}\n```\nRun: {scm.run_url()}")
+        if stage == "coder":
+            scm.relabel(n, [FAILED], [RUNNING, TRIGGER])
+        record(scm, issue, rec["attempt"], "failed", usecase=rec.get("uc"), head=rec["head"], error=str(exc)[:500])
+        raise
+    git("fetch", "--quiet", "origin", f"+refs/heads/{rec['base']}:refs/remotes/origin/{rec['base']}")
+    if stage == "coder":
+        return issue_coded(scm, aws, issue, rec, job_id, result,
+                           local_commit(rec["ref_sha"], f"origin/{rec['base']}"))
+    git("fetch", "--quiet", "origin", f"+refs/heads/{rec['head']}:refs/remotes/origin/{rec['head']}")
+    if stage == "fix":
+        change = rec["change"]
+        try:
+            fix_apply(scm, aws, issue, change, rec["ask"], job_id, result,
+                      local_commit(rec["ref_sha"], f"origin/{rec['head']}"))
+            rec["attempt"]["coder"] = coder_stats(result)
+        except Exception as exc:
+            fix_failed(scm, issue, change["number"], rec["attempt"], rec, exc)
+            raise
+        return flow_reviewed(scm, aws, issue, {**rec, "status": result.get("status")}, result)
+    return flow_reviewed(scm, aws, issue, rec, rec["coder_result"], at={**rec, "result": result})
+
+
+def drive(scm, aws, n: int, what: str, step) -> Optional[str]:
+    """Run one flow of issue ``n``. A parked flow is reported (once per job), not counted as a failure."""
+    try:
+        out = step()
+    except Pending as p:
+        log(f"#{n}: {p.why}; job {p.job_id} is parked, the next pipeline continues it")
+        if p.first:
+            minutes = env("BRIDGE_BUDGET_MINUTES", "45")
+            scm.comment(n, f"🤖 Still running: job `{p.job_id}`. This CI job stops waiting after {minutes} min "
+                           f"(its AWS session would expire); the next scheduled pipeline picks up the result. "
+                           f"Run: {scm.run_url()}")
+        return None
+    except Exception:
+        settle(aws, n)
+        raise
+    settle(aws, n)
+    log(f"{what}: {out}")
+    return out
 
 
 def main() -> int:
@@ -1042,37 +1287,49 @@ def main() -> int:
         return 0
     scm = provider()
     scm.ensure_labels()
+    aws = Aws()
+    failed = 0
+    parked = parked_flows(aws)
+    for rec in parked:                 # first finish what earlier pipelines started
+        try:
+            drive(scm, aws, rec["issue"], f"#{rec['issue']} (resumed)", lambda rec=rec: resume(scm, aws, rec))
+        except Exception as exc:  # noqa: BLE001 - reported on the issue / MR already
+            failed += 1
+            log(f"#{rec['issue']} (resumed) failed: {explain(exc)[:500]}")
+    busy = set(aws.inflight)           # still parked: no new run, no /fix until it ends
+    if budget_left() < 10 * 60:
+        log("this CI job's wait budget is used up; new work waits for the next pipeline")
+        return 1 if failed else 0
     limit = int(env("AGENT_MAX_JOBS", "1"))
     if env("ISSUE_NUMBER"):
         issues = [i for i in [scm.get(int(env("ISSUE_NUMBER")))] if RUNNING not in i["labels"]]
     else:
         issues = scm.candidates()
-    fixes = [] if env("ISSUE_NUMBER") else pending_fixes(scm)
+    issues = [i for i in issues if i["number"] not in busy]
+    fixes = [] if env("ISSUE_NUMBER") else [f for f in pending_fixes(scm) if f["issue"] not in busy]
     if not issues and not fixes:
         log(f"no issue in {TRIGGER!r} and no /fix comment waiting for the agent")
-        return 0
-    aws = Aws()
-    failed = started = 0
+        return 1 if failed else 0
+    started = 0
     for issue in issues:       # waiting issues don't use up the AGENT_MAX_JOBS budget
         if started >= limit:
             break
         log(f"starting #{issue['number']}: {issue['title']}")
         try:
-            outcome = run_issue(scm, issue, aws)
-            log(f"#{issue['number']}: {outcome}")
+            outcome = drive(scm, aws, issue["number"], f"#{issue['number']}", lambda i=issue: run_issue(scm, i, aws))
             started += outcome != DEFERRED
         except Exception as exc:  # noqa: BLE001 - reported on the issue already
             failed += 1
             started += 1
-            log(f"#{issue['number']} failed: {str(exc)[:500]}")
+            log(f"#{issue['number']} failed: {explain(exc)[:500]}")
     fixes = fixes[: max(0, limit - started)]
     for fix in fixes:
         log(f"starting /fix on {scm.change_word} {fix['number']} (issue #{fix['issue']}): {fix['ask'][:100]}")
         try:
-            log(f"/fix {fix['number']}: {run_fix(scm, fix, aws)}")
+            drive(scm, aws, fix["issue"], f"/fix {fix['number']}", lambda f=fix: run_fix(scm, f, aws))
         except Exception as exc:  # noqa: BLE001 - reported on the MR/PR already
             failed += 1
-            log(f"/fix {fix['number']} failed: {str(exc)[:500]}")
+            log(f"/fix {fix['number']} failed: {explain(exc)[:500]}")
     return 1 if failed else 0
 
 

@@ -59,7 +59,7 @@ jobs:
       (!contains(fromJSON('["issue_comment","pull_request_review_comment"]'), github.event_name) ||
        startsWith(github.event.comment.body, '/fix') || startsWith(github.event.comment.body, '/agent fix'))
     runs-on: ubuntu-latest
-    timeout-minutes: 100
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
@@ -68,6 +68,7 @@ jobs:
         with:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION || 'us-west-2' }}
+          role-duration-seconds: 14400   # headroom past the 45-min wait budget; deploy.sh sets the role max to 4h
       - run: python3 -m pip install -q "boto3>=1.40"
       - name: Run the board agent
         env:
@@ -84,6 +85,7 @@ jobs:
           REVIEWER_RUNTIME_ARN: ${{ vars.REVIEWER_RUNTIME_ARN }}
           REVIEW_ROUNDS: ${{ vars.REVIEW_ROUNDS || '2' }}
           ERGO_FALLBACK_MODEL: ${{ vars.ERGO_FALLBACK_MODEL }}
+          BRIDGE_BUDGET_MINUTES: ${{ vars.BRIDGE_BUDGET_MINUTES || '45' }}   # same as GitLab: longer jobs park, next run resumes
           AUTO_MERGE: ${{ github.event.inputs.auto_merge != '' && github.event.inputs.auto_merge != 'default' && github.event.inputs.auto_merge || vars.AUTO_MERGE || '1' }}
           # Only for "issues" events: on a PR comment, github.event.issue.number is the PR's number.
           ISSUE_NUMBER: ${{ github.event.inputs.issue_number || (github.event_name == 'issues' && github.event.issue.number) || '' }}
