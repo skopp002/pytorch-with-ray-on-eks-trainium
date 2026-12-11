@@ -44,6 +44,93 @@ leftovers. Images: the AWS Ray DLC `train-ml-cuda-v1.1.14` (Ray 2.58, Python 3.1
 `torch-neuronx:2.14.3.1-…-sdk2.34.0` for Trainium. The Neuron image has no Ray, so its pods `pip install ray==2.58.0`
 before `ray start` (KubeRay `ray.io/overwrite-container-cmd`).
 
+## Testing the real-AWS notebook end to end
+
+How to run [`who-really-runs-your-training-job.ipynb`](who-really-runs-your-training-job.ipynb) against your account
+and check that it works. It runs **from your laptop**: the laptop only drives AWS (`eksctl`, `kubectl`, `helm`,
+`ray job submit` through port-forwards); training runs on the EKS nodes. Last verified 2026-12-08 on the Trainium-only
+defaults: ≈ $1.80/h, about 1–1.5 h from Create to Tear down.
+
+### 1. Offline checks first (no AWS, no cost)
+```bash
+.venv/bin/python -m pytest -q tests/test_realaws_offline.py   # manifests, eksctl schema, gates, Trainium layout, notebook sync
+```
+All must pass. They catch most configuration mistakes (quoting, AMI, init containers, Ray address) before anything bills.
+
+### 2. Prerequisites (once)
+| Need | Check |
+|---|---|
+| eksctl **≥ 0.230** (Kubernetes 1.36), kubectl, helm, aws CLI v2 | `eksctl version` (`brew upgrade eksctl`); preflight refuses older eksctl |
+| An AWS profile that can create EKS/EC2/IAM/S3 | `aws sts get-caller-identity --profile <profile>` |
+| A login that lasts the run (2–3 h) | `aws sso login --profile <profile>` right before you start |
+| Trn **Spot** quota ≥ 12 vCPU in the region ("All Trn Spot Instance Requests") | preflight prints it |
+| The laptop stays awake and online (port-forwards and job logs are live connections) | `caffeinate -dims &` on macOS |
+| The use case's venv as the notebook kernel: **"Python 3.12 (comic-ray .venv)"** (`usecases/pytorch-with-ray-on-eks-trainium/.venv`), *not* the repo-root `.venv` | the first cell stops with "Wrong kernel" otherwise |
+
+### 3. Settings cell
+Keep the defaults and fill in two lines:
+```python
+PROFILE          = "<your-profile>"
+REGION           = "ap-southeast-4"     # default: trn2.3xlarge Spot, no GPUs
+ENABLE_GPU       = False                # default: GPU panels print a skip note
+NODE_AZ          = "ap-southeast-4c"    # the only AZ there with trn2.3xlarge
+SPOT             = True
+CREATE_CLUSTER   = False                # first pass: stop before anything is created
+CONFIRM_ACCOUNT  = ""
+```
+
+### 4. Run it
+1. **Run All.** It stops on purpose at the *Create* cell. Check the **preflight** output above it:
+   `ami : trn-workers -> ami-… (EKS-optimized AL2023 Neuron, k8s 1.36)`, every `quota : OK`,
+   `spot : trn2.3xlarge placement score N/10 … (likely)` and the `≈ $… per hour` total.
+   **Don't create if the Spot score is below 4**: the node will very likely never launch (sa-east-1 scored 1/10 and
+   failed for 20 min). Pick another `REGION`/`NODE_AZ` instead.
+2. Set `CREATE_CLUSTER = True` and `CONFIRM_ACCOUNT = "<12-digit account id>"` (a **quoted string**, exactly as
+   preflight printed it), then re-run from the Settings cell down. **Billing starts here.**
+3. *Create* takes ~25–35 min. It should end with `device plugins: aws.amazon.com/neuron advertised on trn-worker nodes`,
+   `raycluster.ray.io/ray-trn condition met`, then `cluster ready in N min`.
+4. The panels run one by one. What a passing Trainium-only run prints:
+
+| Panel | Expect |
+|---|---|
+| 1 | every node `True` with Amazon Linux 2023, then `SUCCESS: handoff complete` |
+| 2, 6, 7, 8, 9, 11 | `⏸ panel N skipped: needs the GPU node group` |
+| 3 | `[Kubernetes] … accelerators={'aws.amazon.com/neuron': '1'}` and `[Ray] … neuron_cores=4` |
+| 4 | `readyz check passed`, API server on port 443, no control-plane pods, `SUCCESS` |
+| 5 | the EKS endpoint, and only `system` + `trn-workers` EC2 instances in your account |
+| 10 | a local config check of the vLLM/SGLang `LLMConfig` (it doesn't use the cluster) |
+| **12** | `[ray] cluster has neuron_cores=4; asking for 4 workers x 1 cores`, four `RayTrainWorker`s (world ranks 0–3), `[trainium] worker 1: NEURON_RT_VISIBLE_CORES=1 device=neuron:1 … loss=…`, `SUCCESS`, `Job '…' succeeded` (~1 min) |
+| 13 | `ray-trn: ray_node_cpu_utilization=…, ray_tasks=…, ray_actors=…` |
+
+5. **Tear down** (last section, runs by default with `TEARDOWN_AT_END = True`). It must end with
+   `leftovers: EKS=none  EC2=none  CloudFormation=none  S3=none`. Anything else is still billing: re-run the cell.
+   If the kernel died, open a fresh one, run only the Settings cells, then the Tear down cell.
+
+### 5. If something fails
+| Symptom | Cause | Do |
+|---|---|---|
+| `Wrong kernel: … has no ['torch', 'ray']` | the repo-root `.venv` (or another interpreter) is selected | pick "Python 3.12 (comic-ray .venv)" |
+| `CONFIRM_ACCOUNT must be …` | empty, unquoted (a number), or the Settings cell wasn't re-run | quote it and re-run from Settings |
+| `eksctl … too old` | eksctl < 0.230 | `brew upgrade eksctl` |
+| *Create*: `exceeded max wait time for StackCreateComplete`; the ASG shows `UnfulfillableCapacity` | no Spot capacity for that type in that AZ | tear down; choose a region/AZ with a Spot score ≥ 4 |
+| `devices never showed up: [('trn-worker', 'aws.amazon.com/neuron')]`; the `neuron-device-plugin` pod says `neuron driver is not running on the host` | the node runs a non-Neuron AMI | preflight must print the Neuron `ami` line; re-run it and recreate the `trn-workers` node group |
+| `ray-trn` worker stuck in `Init:0/1`, init logs `ray: command not found` | KubeRay's injected GCS check (needs Ray in the Neuron image) | the driver turns injection off and adds `wait-for-head`; re-run *Create* (it reuses the cluster) |
+| A panel says `Failed to connect to Ray at address: http://127.0.0.1:8265` on a Trainium-only run | a job went to the GPU cluster's port | `realaws.job(..., address=TRN_ADDR)` must be used; check `RAY_ADDRESS` |
+| Laptop slept / VPN dropped mid-run | port-forwards and job log streams died; the cluster keeps billing | re-run the port-forward cell, then the panel; or tear down |
+
+**Debugging from a terminal** (the notebook's private kubeconfig, never your `~/.kube/config`):
+```bash
+export KUBECONFIG=$PWD/.state/real/kubeconfig AWS_PROFILE=<profile> AWS_REGION=ap-southeast-4
+kubectl get nodes -L role,node.kubernetes.io/instance-type
+kubectl get raycluster,pods -o wide
+kubectl get pods -n kube-system | grep neuron                  # then: kubectl logs -n kube-system <neuron-device-plugin-…>
+aws autoscaling describe-scaling-activities --auto-scaling-group-name <eks-trn-workers-…> --max-items 3
+```
+
+### 6. The GPU panels
+They need `ENABLE_GPU = True` and a region/AZ where preflight shows **both** `g5.12xlarge` and `trn2.3xlarge` offered,
+with Spot scores ≥ 4 (or set `SPOT = False` and pay on-demand for the GPU). Not yet run on AWS: expect first-run fixes.
+
 ## The panels
 
 | # | Panel | What the code shows | Laptop |
