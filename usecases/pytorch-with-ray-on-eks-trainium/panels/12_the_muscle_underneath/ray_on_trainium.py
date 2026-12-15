@@ -15,8 +15,12 @@ On real Trainium this uses the native path that Neuron SDK 2.33+ provides (no to
     calls init_process_group) and ``RAY_EXPERIMENTAL_NOSET_NEURON_RT_VISIBLE_CORES=1`` (torch-neuronx
     pins cores by LOCAL_RANK itself, as under torchrun) -- see raycluster_trainium.yaml;
   * no ``dist.barrier()`` (not supported by the custom backend); sync with ``torch_neuronx.synchronize()``.
-Ran on trn2.3xlarge (Spot, ap-southeast-4c) on 2026-12-08 through the real-AWS notebook: 4 Ray Train
+Ran on trn2.3xlarge (Spot, ap-southeast-4c) on 2026-12-08 through the notebook: 4 Ray Train
 workers x 1 logical NeuronCore. Without Neuron cores it falls back to the same loop on CPU/gloo.
+
+``--profile-dir DIR`` (neuron-explorer-supplement.ipynb) adds ``--profile-steps`` steps after the warm-up and
+records rank 0's with torch.profiler + NeuronConfig (comic/neuron_profile.py) for Neuron Explorer; SUCCESS then
+also needs the device trace, NEFFs and system trace on disk. Not run on hardware yet; the CPU path has an offline test (tests/test_explorer_offline.py).
 """
 
 import argparse
@@ -58,17 +62,49 @@ def train_func(config):
         model = ray.train.torch.prepare_model(TinyDecoder())
     cores = os.environ.get("NEURON_RT_VISIBLE_CORES", "?")
     opt = torch.optim.AdamW(model.parameters(), lr=3e-3)
-    for step in range(config["steps"]):
+    sync = torch_neuronx.synchronize if config["neuron"] else None
+
+    def step():
         ids = batch().to(device)
         loss = model(ids, labels=ids)
         loss.backward()
         opt.step()
         opt.zero_grad()
-    if config["neuron"]:
-        torch_neuronx.synchronize()
+        return loss
+
+    for _ in range(config["steps"]):     # also the warm-up for --profile-dir: the graphs are compiled by now
+        loss = step()
+    if sync:
+        sync()
     print(f"[trainium] worker {rank}: NEURON_RT_VISIBLE_CORES={cores} device={device} "
           f"node={ctx.get_node_rank()} loss={loss.item():.3f}", flush=True)
-    ray.train.report({"loss": loss.item(), "cores": cores})
+    report = {"loss": loss.item(), "cores": cores}
+    if config.get("profile_dir"):
+        # Every rank runs the extra steps (FSDP's collectives need all of them); rank 0 records them.
+        n = config["profile_steps"]
+        if rank == 0:
+            from comic.neuron_profile import complete, profile_steps
+            out = os.path.join(config["profile_dir"], f"rank{rank}")
+            counts = profile_steps(step, n, out, neuron=config["neuron"], sync=sync)
+            report["profile_complete"] = complete(counts, neuron=config["neuron"])
+            print(f"[profile] pod={os.environ.get('HOSTNAME', '?')} dir={out} steps={n} files={counts} "
+                  f"complete={report['profile_complete']}", flush=True)
+        else:
+            for _ in range(n):
+                step()
+            if sync:
+                sync()
+    if rank == 0 and "profile_complete" in report:
+        # Ray Train v2 hands the driver only metrics that came with a checkpoint (Result.metrics), so rank 0 attaches
+        # a tiny one; without it main() can't see whether the capture is complete.
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "profile.json"), "w") as f:
+                json.dump(report, f)
+            ray.train.report(report, checkpoint=ray.train.Checkpoint.from_directory(d))
+    else:
+        ray.train.report(report)
 
 
 def main():
@@ -77,6 +113,9 @@ def main():
     p.add_argument("--cores-per-worker", type=int, default=2)
     p.add_argument("--steps", type=int, default=3)
     p.add_argument("--storage-path", default=None, help="s3://bucket/prefix on a real cluster")
+    p.add_argument("--profile-dir", default=None,
+                   help="capture a Neuron Explorer profile of rank 0 into this directory (in the worker pod)")
+    p.add_argument("--profile-steps", type=int, default=3, help="steps to profile, after --steps of warm-up")
     args = p.parse_args()
 
     ray.init(runtime_env={"py_modules": [os.path.join(ROOT, "comic")]})
@@ -89,14 +128,20 @@ def main():
                                                 "trn-results")
     result = TorchTrainer(
         train_func,
-        train_loop_config={"steps": args.steps, "neuron": HAVE_NEURON},
+        train_loop_config={"steps": args.steps, "neuron": HAVE_NEURON,
+                           "profile_dir": args.profile_dir, "profile_steps": args.profile_steps},
+        # --cores-per-worker 0 is the CPU stand-in: Ray rejects an all-zero bundle, so each worker asks for 1 CPU.
         scaling_config=ScalingConfig(num_workers=args.num_workers,
-                                     resources_per_worker={"neuron_cores": args.cores_per_worker}),
+                                     resources_per_worker=({"neuron_cores": args.cores_per_worker}
+                                                           if args.cores_per_worker else {"CPU": 1})),
         torch_config=TorchConfig(backend="neuron") if HAVE_NEURON else None,
         run_config=RunConfig(storage_path=storage),
     ).fit()
     print(f"[ray] done: {args.num_workers} workers x {args.cores_per_worker} neuron_cores each "
           f"(error={result.error})")
+    if args.profile_dir and not (result.metrics or {}).get("profile_complete"):
+        print("[profile] the capture is missing files Neuron Explorer needs (see the [profile] line above)")
+        sys.exit(1)
     print("SUCCESS")
 
 

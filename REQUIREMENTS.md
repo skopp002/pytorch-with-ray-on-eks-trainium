@@ -54,7 +54,7 @@ should also break a test. When a rule changes, update this file in the same comm
 | # | Requirement | Enforced by |
 |---|---|---|
 | R6.1 | GitLab/GitHub tokens never reach AWS. The runtimes read and write only one S3 prefix. | bridge design (`ci/board_poll.py`), `agentcore/iam/*` |
-| R6.2 | Agents never create real cloud resources: no `aws`, `kubectl`, `eksctl`, `helm`, `pip`, `create_cluster`, real-AWS notebooks or `--real`. Tests run offline or on emulators. Deploying real resources is a human step. | `guard.py` (`HUMAN_ONLY`, Bash allowlist) |
+| R6.2 | Agents never create real cloud resources: no `aws`, `kubectl`, `eksctl`, `helm`, `pip`, `create_cluster`, use-case notebooks or `--real`. Tests run offline. Deploying real resources is a human step. | `guard.py` (`HUMAN_ONLY`, Bash allowlist) |
 | R6.3 | Session subprocesses run without the runtime's AWS credentials (sandboxed with bubblewrap). | `claude_runner.py`, `agentcore/agent/Dockerfile` |
 | R6.4 | CI files, `agentcore/`, `.github/`, `docs/misc/` and `.state/` are never writable by an agent. | `guard.py` |
 | R6.5 | No account IDs, secrets or personal details in public docs. | review rule (R1.4 "scope and safety") |

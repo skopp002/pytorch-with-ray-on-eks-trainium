@@ -11,10 +11,10 @@ The roll-call. Three layers, one job each — and each one cheerfully refuses to
 - **ML Engineer:** …so which of you is actually in charge of my job?
 
 ## THE FACTS (claims the code must stay consistent with)
-The layers, their official logos, and the single job each one owns. The rest of this comic is only about how they pass work to one another: Kubernetes allocates, PyTorch computes, Ray coordinates.
+Three layers, three jobs: Kubernetes allocates, PyTorch computes, Ray coordinates. Everything from here on is about how they pass work to one another.
 
 ## Acceptance
 - **Must demonstrate:** Kubernetes reports device counts, PyTorch the model, Ray the workers; each knows only its own.
-- **Checked offline by:** `tests/test_offline.py`, `tests/test_realaws_offline.py` (manifests vs CRD/eksctl schemas, no AWS)
-- **On real AWS** (the real-AWS notebook; a person runs it, never the agent): Trainium half passed (2026-12-08); CUDA half not yet run
+- **Checked offline by:** `tests/test_offline.py`, `tests/test_aws_offline.py` (manifests vs CRD/eksctl schemas, no AWS)
+- **On AWS** (the notebook; a person runs it, never the agent): Trainium half passed (2026-12-08); CUDA half not yet run
 - **Files:** `panels/03_meet_the_layers/who_owns_what.py`

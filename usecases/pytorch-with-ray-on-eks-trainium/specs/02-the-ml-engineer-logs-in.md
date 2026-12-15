@@ -11,10 +11,10 @@ Morning. One engineer, one model to fine-tune, one hundred idle machines.
 - **Ray:** I'll run the job and survive it.
 
 ## THE FACTS (claims the code must stay consistent with)
-From here the story follows the software. Each layer takes over from the human and leans on the layer beneath it — Kubernetes hands out machines, PyTorch defines the model, Ray runs the job. The engineer does not place a single process by hand.
+From here the story follows the software. Each layer takes over from the human and leans on the layer beneath it — Kubernetes hands out machines, PyTorch defines the model, Ray runs the job. The engineer doesn't place a single process by hand.
 
 ## Acceptance
 - **Must demonstrate:** One `ray job submit` reaches every Ray node; no SSH, no hostnames.
-- **Checked offline by:** `tests/test_offline.py`, `tests/test_realaws_offline.py` (manifests vs CRD/eksctl schemas, no AWS)
-- **On real AWS** (the real-AWS notebook; a person runs it, never the agent): GPU panel: not yet run on AWS (needs ENABLE_GPU=True)
+- **Checked offline by:** `tests/test_offline.py`, `tests/test_aws_offline.py` (manifests vs CRD/eksctl schemas, no AWS)
+- **On AWS** (the notebook; a person runs it, never the agent): GPU panel: not yet run on AWS (needs ENABLE_GPU=True)
 - **Files:** `panels/02_ml_engineer_logs_in/hello_cluster.py`, `panels/02_ml_engineer_logs_in/submit.sh`

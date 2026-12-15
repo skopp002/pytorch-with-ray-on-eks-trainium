@@ -10,10 +10,10 @@ First question of the day: where does the job actually run?
 - **Kubernetes:** Your pods land on the workers. Never on my brain.
 
 ## THE FACTS (claims the code must stay consistent with)
-kube-apiserver :6443 · etcd :2379/:2380 · scheduler :10259 · controller-manager :10257 · kubelet :10250 (official Kubernetes defaults). etcd wants an odd member count for quorum; three is the smallest real HA control plane.
+Default ports: `kube-apiserver` :6443 · `etcd` :2379/:2380 · `kube-scheduler` :10259 · `kube-controller-manager` :10257 · `kubelet` :10250. etcd needs an odd member count for quorum; three is the smallest highly available control plane — which leaves 97 of the 100 boxes as workers.
 
 ## Acceptance
 - **Must demonstrate:** Control-plane components and ports; a worker pod can't land on the control plane (server dry-run).
-- **Checked offline by:** `tests/test_offline.py`, `tests/test_realaws_offline.py` (manifests vs CRD/eksctl schemas, no AWS)
-- **On real AWS** (the real-AWS notebook; a person runs it, never the agent): passed on trn2.3xlarge (2026-12-08)
+- **Checked offline by:** `tests/test_offline.py`, `tests/test_aws_offline.py` (manifests vs CRD/eksctl schemas, no AWS)
+- **On AWS** (the notebook; a person runs it, never the agent): passed on trn2.3xlarge (2026-12-08)
 - **Files:** `panels/04_kubernetes_sets_the_table/inspect_control_plane.sh`, `panels/04_kubernetes_sets_the_table/worker_pod.yaml`

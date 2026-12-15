@@ -16,7 +16,7 @@ def test_allowed(cmd):
     ("git commit -m x", "git commit"), ("git push origin HEAD", "git push"),
     ("curl https://example.com", "allowlist"), ("echo $(cat ~/.aws/credentials)", "substitution"),
     ("echo hi > file.py", "redirection"), ("python -m pip install requests", "installing"),
-    ("python -c 'from comic import realaws; realaws.create_cluster(s)'", "human-only"),
+    ("python -c 'from comic import aws; aws.create_cluster(s)'", "human-only"),
     ("aws s3 ls", "human-only"), ("kubectl get nodes", "human-only"),
     ("python tools/check_emulator_fidelity.py --real --profile p", "human-only"),
     ("find . -name '*.py' -delete", "find"), ("sed -i s/a/b/ f.py", "sed -i"),

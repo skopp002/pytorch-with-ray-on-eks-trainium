@@ -16,7 +16,7 @@ NAMESPACE=${NAMESPACE:-default}
 # Dependencies arrive per job via runtime_env -- no image rebuild. (PIP_IN_RUNTIME_ENV=0 skips the
 # pip step when the package is already in the image / venv.)
 if [[ "${PIP_IN_RUNTIME_ENV:-1}" == 1 ]]; then PIP='"pip": ["toolkit-for-ray-on-sagemaker-ai"], '; else PIP=''; fi
-RUNTIME_ENV="{${PIP}\"excludes\": [\".venv\", \".state\", \".local-tools\"], \"env_vars\": {\"STEPS\": \"5\", \"NUM_WORKERS\": \"2\"}}"
+RUNTIME_ENV="{${PIP}\"excludes\": [\"venv\", \".venv\", \".state\", \".local-tools\"], \"env_vars\": {\"STEPS\": \"5\", \"NUM_WORKERS\": \"2\"}}"
 
 case "$TARGET" in
   local)
@@ -32,7 +32,7 @@ case "$TARGET" in
     # DIY: hand-written RayCluster (panels/07_ray_steps_in/raycluster.yaml) and a
     # port-forward to see your own dashboard.
     if [[ "${RAY_ADDRESS:-}" == http* ]] && curl -sf "$RAY_ADDRESS/api/version" >/dev/null; then
-      ADDRESS=$RAY_ADDRESS     # already forwarded (the real-AWS notebook keeps one open)
+      ADDRESS=$RAY_ADDRESS     # already forwarded (the notebook keeps one open)
     else
       kubectl -n "$NAMESPACE" port-forward "svc/${RAY_CLUSTER}-head-svc" 8265:8265 >/dev/null &
       PF=$!; trap 'kill $PF' EXIT; sleep 3

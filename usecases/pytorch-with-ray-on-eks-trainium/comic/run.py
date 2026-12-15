@@ -25,7 +25,7 @@ def sh(cmd: Sequence[str] | str, *, keep: Optional[Iterable[str]] = None, timeou
     """Run ``cmd`` (a panel script path, or argv) with ``env``; stream filtered output.
 
     ``keep``: only print lines matching one of these regexes (everything is still returned). ``env`` is
-    required: the real-AWS notebook passes ``comic.realaws.env(settings)`` (real account, private kubeconfig),
+    required: the notebook passes ``comic.aws.env(settings)`` (real account, private kubeconfig),
     so nothing runs with whatever the shell happens to have. Raises if the command fails, or never prints
     SUCCESS when ``check`` is true.
     """

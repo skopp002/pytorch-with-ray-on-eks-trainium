@@ -9,10 +9,10 @@ The checkpoint is in S3. Now actual humans want to talk to it.
 - **Ray:** Same me, different job. I load the fine-tuned model into a few long-lived replicas, put an HTTP proxy in front, and add replicas as the chat traffic climbs. You don't redeploy anything.
 
 ## THE FACTS (claims the code must stay consistent with)
-Ray Serve models an application as one or more Deployments; each Deployment runs replicas, and each replica is an actor. Requests arrive through an HTTP proxy and are routed to replicas; the autoscaler adjusts the replica count with load. A Ray Train worker is an Actor holding gradients and optimizer state; a Ray Serve replica is an Actor holding the loaded model — same primitive, one trains, one answers.
+Ray Serve models an application as one or more deployments; each deployment runs replicas, and each replica is an actor. Requests arrive through an HTTP proxy and are routed to replicas, and the autoscaler adjusts the replica count with load. A Ray Train worker is an actor holding gradients and optimizer state; a Ray Serve replica is an actor holding the loaded model — same primitive, one trains, one answers.
 
 ## Acceptance
 - **Must demonstrate:** Serve replicas load panel 7's S3 checkpoint once; autoscaling goes from 1 to ≥2 replicas under load.
-- **Checked offline by:** `tests/test_offline.py`, `tests/test_realaws_offline.py` (manifests vs CRD/eksctl schemas, no AWS)
-- **On real AWS** (the real-AWS notebook; a person runs it, never the agent): GPU panel: not yet run on AWS (needs ENABLE_GPU=True)
+- **Checked offline by:** `tests/test_offline.py`, `tests/test_aws_offline.py` (manifests vs CRD/eksctl schemas, no AWS)
+- **On AWS** (the notebook; a person runs it, never the agent): GPU panel: not yet run on AWS (needs ENABLE_GPU=True)
 - **Files:** `panels/09_ray_serve_takes_it_live/serve_chat.py`

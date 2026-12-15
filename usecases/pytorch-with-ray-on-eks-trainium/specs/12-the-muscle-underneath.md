@@ -10,10 +10,10 @@ Every layer above this one is software. Down here is where the math actually hap
 - **Kubernetes:** I don't care which — I just count nvidia.com/gpu and aws.amazon.com/neuron.
 
 ## THE FACTS (claims the code must stay consistent with)
-PyTorch runs on GPU (CUDA / NCCL) or Trainium (Neuron / XLA). Kubernetes schedules them via device plugins — nvidia.com/gpu and aws.amazon.com/neuron. Cross-node collectives ride EFA — OS-bypass RDMA over the SRD protocol, which sprays one flow across many paths and reorders at the far end.
+PyTorch runs on NVIDIA GPUs (CUDA / NCCL) or AWS Trainium (Neuron SDK / XLA). Kubernetes schedules them through device plugins that advertise `nvidia.com/gpu` and `aws.amazon.com/neuron`. A p5.48xlarge has 8× H100; a trn2.48xlarge has 16 Trainium2 chips. Node-to-node collectives ride EFA — OS-bypass networking over AWS's SRD protocol, which sprays a single flow across many network paths and reorders packets at the far end.
 
 ## Acceptance
 - **Must demonstrate:** One loop picks cuda/nccl, neuron, or cpu/gloo; Ray pins NEURON_RT_VISIBLE_CORES per worker.
-- **Checked offline by:** `tests/test_offline.py`, `tests/test_realaws_offline.py` (manifests vs CRD/eksctl schemas, no AWS)
-- **On real AWS** (the real-AWS notebook; a person runs it, never the agent): Trainium half passed: 4 workers x 1 NeuronCore (2026-12-08); CUDA half not yet run
+- **Checked offline by:** `tests/test_offline.py`, `tests/test_aws_offline.py` (manifests vs CRD/eksctl schemas, no AWS)
+- **On AWS** (the notebook; a person runs it, never the agent): Trainium half passed: 4 workers x 1 NeuronCore (2026-12-08); CUDA half not yet run
 - **Files:** `panels/12_the_muscle_underneath/device_agnostic_train.py`, `panels/12_the_muscle_underneath/gpu_pod.yaml`, `panels/12_the_muscle_underneath/ray_on_trainium.py`, `panels/12_the_muscle_underneath/raycluster_trainium.yaml`, `panels/12_the_muscle_underneath/trainium_pod.yaml`

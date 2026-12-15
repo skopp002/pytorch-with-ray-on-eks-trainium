@@ -1,17 +1,17 @@
-"""Real-AWS mode: the same panels on a real EKS cluster with GPU and Trainium nodes. BILLABLE.
+"""The AWS driver: the same panels on a real EKS cluster with GPU and Trainium nodes. BILLABLE.
 
-Used by who-really-runs-your-training-job.ipynb (the real-AWS notebook). Everything here runs against YOUR account
+Used by who-really-runs-your-training-job.ipynb (the notebook). Everything here runs against YOUR account
 through the AWS profile you name; nothing is created until you call ``create_cluster``,
 and ``teardown`` deletes all of it.
 
     s = Settings(profile="my-profile", region="us-east-2")
     pre = preflight(s)                 # read-only: identity, instance offerings, quotas, live prices
-    write_manifests(s, pre)            # .state/real/: eksctl cluster config + 2 RayClusters
+    write_manifests(s, pre)            # .state/aws/: eksctl cluster config + 2 RayClusters
     create_cluster(s)                  # ~25 min, eksctl + KubeRay + RayClusters
     ...
     teardown(s)                        # deletes the cluster, node groups, IRSA role and (optionally) the bucket
 
-Isolation: a private kubeconfig (.state/real/kubeconfig) -- your ~/.kube/config is never read or
+Isolation: a private kubeconfig (.state/aws/kubeconfig) -- your ~/.kube/config is never read or
 written -- and ambient AWS_*/RAY_*/KUBECONFIG variables from your shell are stripped.
 """
 
@@ -31,7 +31,7 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
-STATE = ROOT / ".state" / "real"
+STATE = ROOT / ".state" / "aws"
 BIN = Path(sys.executable).parent
 
 # Images. The AWS Deep Learning Container for Ray (GPU) ships Ray 2.58.0 / Python 3.13 / CUDA 13
@@ -575,7 +575,7 @@ def job(s: Settings, entrypoint: list[str], *, address: str = "http://127.0.0.1:
         keep=None, check: bool = True) -> str:
     """`ray job submit` this use case's folder to a real RayCluster and stream the job's logs."""
     from .run import sh
-    runtime_env = {"excludes": [".venv", ".state", ".local-tools", "*.ipynb", ".pytest_cache"],
+    runtime_env = {"excludes": ["venv", ".venv", ".state", ".local-tools", "*.ipynb", ".pytest_cache"],
                    "env_vars": {"COMIC_BUCKET": s.bucket, "PYTHONUNBUFFERED": "1", **(env_vars or {})}}
     if pip:
         runtime_env["pip"] = pip

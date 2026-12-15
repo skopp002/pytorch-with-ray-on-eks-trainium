@@ -40,6 +40,24 @@ class RecordedAws:
 
 @pytest.fixture
 def recorded_aws(monkeypatch):
-    from comic import realaws
-    monkeypatch.setattr(realaws, "_boto", lambda s, service, region=None: RecordedAws(service, region or s.region))
+    from comic import aws
+    monkeypatch.setattr(aws, "_boto", lambda s, service, region=None: RecordedAws(service, region or s.region))
     return FACTS
+
+
+@pytest.fixture
+def pre(recorded_aws, monkeypatch, tmp_path):
+    """make(region=..., **settings) -> (Settings, preflight result), offline: recorded EC2 data, stubbed prices."""
+    from comic import aws
+    monkeypatch.setattr(aws, "STATE", tmp_path)
+    monkeypatch.setattr(aws, "hourly_prices", lambda s, types: {t: 1.0 for t in types})
+    monkeypatch.setattr(aws, "check_quotas", lambda s, info: {})
+    monkeypatch.setattr(aws, "check_eksctl", lambda s: None)          # tested below, not this machine's eksctl
+    monkeypatch.setattr(aws, "spot_prices", lambda s, types, az: {t: 0.5 for t in types})
+    monkeypatch.setattr(aws, "spot_scores", lambda s, types, az: {t: 9 for t in types})
+    monkeypatch.setattr(aws, "neuron_ami", lambda s: "ami-0neuron0000000000")
+    monkeypatch.setattr(aws.shutil, "which", lambda tool: f"/usr/bin/{tool}")   # aws/eksctl/kubectl/helm "installed"
+    def make(region="sa-east-1", **kw):   # recorded: trn2.3xlarge + g5.12xlarge share sa-east-1a and -1b
+        s = aws.Settings(profile="default", region=region, **kw)
+        return s, aws.preflight(s)
+    return make

@@ -10,10 +10,10 @@ The awkward question every on-call engineer eventually asks.
 - **Kubernetes:** You own the workers. AWS owns the brain. That line does not move.
 
 ## THE FACTS (claims the code must stay consistent with)
-EKS runs a dedicated control plane per cluster across at least three Availability Zones; you never SSH into apiserver or etcd. You own the data plane — the worker node groups.
+Amazon EKS runs a dedicated control plane for each cluster — at least two API server instances and three etcd instances across three Availability Zones. You never SSH into the API server or etcd. You own the data plane: the worker node groups.
 
 ## Acceptance
 - **Must demonstrate:** The EKS control plane is only an endpoint; only worker EC2 instances are in the account; the cluster config declares node groups only.
-- **Checked offline by:** `tests/test_offline.py`, `tests/test_realaws_offline.py` (manifests vs CRD/eksctl schemas, no AWS)
-- **On real AWS** (the real-AWS notebook; a person runs it, never the agent): passed on trn2.3xlarge (2026-12-08)
+- **Checked offline by:** `tests/test_offline.py`, `tests/test_aws_offline.py` (manifests vs CRD/eksctl schemas, no AWS)
+- **On AWS** (the notebook; a person runs it, never the agent): passed on trn2.3xlarge (2026-12-08)
 - **Files:** `panels/05_eks_runs_the_brain/eks_brain.sh`, `panels/05_eks_runs_the_brain/eks_cluster.yaml`

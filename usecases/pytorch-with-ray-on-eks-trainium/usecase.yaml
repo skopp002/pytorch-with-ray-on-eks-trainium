@@ -10,7 +10,7 @@ issue_param: panel                                         # issue field -> spec
 scope:                                                     # a panel-07 issue may touch only these
   per_panel: ["panels/{panel}_*/**", "tests/test_offline.py", "specs/{panel}-*.md"]
   shared: ["comic/**", "tools/**", "README.md", "who-really-runs-your-training-job.ipynb"]
-  never: [".state/**", ".venv/**", "../../docs/misc/**"]
+  never: [".state/**", "venv/**", ".venv/**", "../../docs/misc/**"]
 
 test_env:
   python: "3.12"
@@ -18,8 +18,8 @@ test_env:
   setup: []                                                # nothing to start: every check is offline
 verify:                                                    # must pass after every change; must not regress
   - {cmd: "python -m pytest -q tests/test_offline.py", cwd: "usecases/pytorch-with-ray-on-eks-trainium"}
-  - {cmd: "python -m pytest -q tests/test_realaws_offline.py", cwd: "usecases/pytorch-with-ray-on-eks-trainium"}
-  - {cmd: "python tools/build_real_notebook.py",       cwd: "usecases/pytorch-with-ray-on-eks-trainium", when: notebook}
+  - {cmd: "python -m pytest -q tests/test_aws_offline.py", cwd: "usecases/pytorch-with-ray-on-eks-trainium"}
+  - {cmd: "python tools/build_notebook.py",       cwd: "usecases/pytorch-with-ray-on-eks-trainium", when: notebook}
   # the panels run only on real AWS, through the notebook: billable, so a person runs it, never the agent
 budget_usd: 15
 max_files_per_subtask: 4
@@ -39,3 +39,8 @@ context:                                                   # fetched by the orch
   skills: [aws-containers, aws-iam, aws-observability]
   glossary: usecases/pytorch-with-ray-on-eks-trainium/context/glossary.md
   do_not: usecases/pytorch-with-ray-on-eks-trainium/context/anti-patterns.md
+
+publish:                                                   # ci/publish_usecase.py: the public, standalone copy
+  repo: https://github.com/skopp002/pytorch-with-ray-on-eks-trainium.git
+  branch: main
+  exclude: [usecase.yaml, AGENT.md, "context/", "specs/", tools/build_specs.py]   # board-agent files stay here

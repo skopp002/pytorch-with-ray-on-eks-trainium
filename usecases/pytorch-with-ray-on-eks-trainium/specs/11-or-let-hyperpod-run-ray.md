@@ -10,10 +10,10 @@ Everything so far assumed you wire Ray up yourself. You don't have to.
 - **Ray:** Yes. SageMaker HyperPod.
 
 ## THE FACTS (claims the code must stay consistent with)
-Ray on SageMaker HyperPod integrates open-source KubeRay (RayCluster/RayJob/RayService) and the standard Ray APIs with HyperPod's purpose-built infrastructure on EKS — existing Ray scripts run unmodified, submitted remotely with toolkit-for-ray-on-sagemaker-ai. Beyond the four conveniences above it adds three training-resilience layers: automatic node recovery (with FailureConfig retries), a per-node hung-job detection agent surfaced to CloudWatch and the Ray Train Grafana dashboard, and tiered checkpointing. Source: AWS Machine Learning Blog, August 2026.
+Ray on SageMaker HyperPod (launched August 2026) works with open-source KubeRay (`RayCluster`, `RayJob`, `RayService`) and standard Ray APIs on HyperPod's EKS-based infrastructure, so existing Ray scripts run unmodified; `toolkit-for-ray-on-sagemaker-ai` handles remote job submission. Beyond the four conveniences above, it adds three training-resilience layers: automatic node recovery (paired with `FailureConfig` retries), a per-node job-monitoring agent that flags hung jobs in CloudWatch and the Ray Train Grafana dashboard, and tiered checkpointing.
 
 ## Acceptance
 - **Must demonstrate:** The same `ray job submit`, with only --address changed; HyperPod cluster via the SageMaker API; hang-detection registration.
-- **Checked offline by:** `tests/test_offline.py`, `tests/test_realaws_offline.py` (manifests vs CRD/eksctl schemas, no AWS)
-- **On real AWS** (the real-AWS notebook; a person runs it, never the agent): GPU panel: not yet run on AWS (needs ENABLE_GPU=True)
+- **Checked offline by:** `tests/test_offline.py`, `tests/test_aws_offline.py` (manifests vs CRD/eksctl schemas, no AWS)
+- **On AWS** (the notebook; a person runs it, never the agent): GPU panel: not yet run on AWS (needs ENABLE_GPU=True)
 - **Files:** `panels/11_or_let_hyperpod_run_ray/hyperpod_train_job.py`, `panels/11_or_let_hyperpod_run_ray/submit.sh`

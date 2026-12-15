@@ -9,10 +9,10 @@ The model is the easy part. Watch what happens when it stops fitting on one GPU.
 - **PyTorch:** Trouble is, 8B parameters don't fit on one GPU. So I shard parameters, gradients and optimizer state across GPUs and nodes with FSDP, sync them by all-reduce every backward pass — and now I'm hand-tracking which rank is alive. If ONE node dies the whole thing just hangs. I wanted to do ML, not roll-call!
 
 ## THE FACTS (claims the code must stay consistent with)
-A decoder-only LLM is a token embedding, a stack of N transformer blocks (each self-attention + a feed-forward layer), and an LM head that predicts the next token. At ~8B parameters the model and optimizer state don't fit on one GPU, so training shards them across GPUs and nodes (FSDP) and replicates data-parallel work (DDP), syncing gradients by all-reduce during the backward pass. With plain torch.distributed, a dead worker hangs the collective — there's no automatic recovery.
+A decoder-only LLM is a token embedding, a stack of N transformer blocks (self-attention + feed-forward), and an LM head that predicts the next token. Full fine-tuning with Adam in mixed precision needs roughly 16 bytes per parameter for weights, gradients, and optimizer state — about 128 GB at 8B, more than one 80 GB GPU. FSDP shards that state across GPUs and nodes and syncs it with all-gather and reduce-scatter every step (DDP, by contrast, replicates the model and all-reduces gradients). With plain `torch.distributed`, one dead rank hangs the collective, and recovery logic is yours to write.
 
 ## Acceptance
 - **Must demonstrate:** FSDP2 shards parameters across ranks; one lost rank blocks every survivor in the collective, then the job dies.
-- **Checked offline by:** `tests/test_offline.py`, `tests/test_realaws_offline.py` (manifests vs CRD/eksctl schemas, no AWS)
-- **On real AWS** (the real-AWS notebook; a person runs it, never the agent): GPU panel: not yet run on AWS (needs ENABLE_GPU=True)
+- **Checked offline by:** `tests/test_offline.py`, `tests/test_aws_offline.py` (manifests vs CRD/eksctl schemas, no AWS)
+- **On AWS** (the notebook; a person runs it, never the agent): GPU panel: not yet run on AWS (needs ENABLE_GPU=True)
 - **Files:** `panels/06_pytorch_wants_to_do_science/fsdp_torchrun.py`

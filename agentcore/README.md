@@ -91,8 +91,8 @@ MR (no force-push). Then Opus reviews again. Anyone else's `/fix` gets a reply a
    (an agent-written manifest can't widen itself). The scaffold session may write only the four manifest
    files. CI files, `agentcore/`, `.github/`, `docs/misc/` and `.state/` are never writable. Out-of-scope
    edits are refused, and anything that slipped through is reverted.
-4. **Human-only actions.** No `aws`, `kubectl`, `eksctl`, `helm`, `pip`, `create_cluster`, the real-AWS
-   notebook, or `--real`. Sessions' subprocesses get no credentials, and tests run offline or on emulators.
+4. **Human-only actions.** No `aws`, `kubectl`, `eksctl`, `helm`, `pip`, `create_cluster`, a use case's
+   notebook, or `--real`. Sessions' subprocesses get no credentials, and tests run offline.
    Deploying a use case's real AWS resources is a human step.
 5. **Merge gate.** Merge only if Opus approves with no blocker or major finding, Opus's own run of the
    verify commands passes, the coder's verify passed, the merge is pinned to the reviewed sha (a later push

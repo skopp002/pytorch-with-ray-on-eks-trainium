@@ -7,3 +7,6 @@ __pycache__/
 *.pyc
 .DS_Store
 .pytest_cache/
+
+# ci/publish_usecase.py: local clones of the public per-use-case repos
+.publish/

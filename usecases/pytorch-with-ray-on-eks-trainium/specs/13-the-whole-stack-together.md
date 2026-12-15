@@ -8,10 +8,10 @@ One system, bottom to top — every layer sitting on the band it owns, with the 
 (diagram only)
 
 ## THE FACTS (claims the code must stay consistent with)
-Bottom-up, one system: the metal runs the math → Kubernetes (or SageMaker HyperPod) hands out the machines → PyTorch defines the model → Ray runs the job and survives failures → the dashboards watch all of it. Layout after awslabs "Building Blocks for Foundation Model Training and Inference on AWS."
+Bottom-up, one system: the metal runs the math → Kubernetes (or SageMaker HyperPod) hands out the machines → PyTorch defines the model → Ray runs the job and survives failures → the dashboards watch all of it. Layout after the AWS Frameworks team's Building Blocks for Foundation Model Training and Inference on AWS.
 
 ## Acceptance
 - **Must demonstrate:** Bottom to top: train with a crash → S3 → serve → Prometheus metrics; all manifests CRD-valid.
-- **Checked offline by:** `tests/test_offline.py`, `tests/test_realaws_offline.py` (manifests vs CRD/eksctl schemas, no AWS)
-- **On real AWS** (the real-AWS notebook; a person runs it, never the agent): Trainium cluster metrics passed (2026-12-08); GPU train/serve not yet run
+- **Checked offline by:** `tests/test_offline.py`, `tests/test_aws_offline.py` (manifests vs CRD/eksctl schemas, no AWS)
+- **On AWS** (the notebook; a person runs it, never the agent): Trainium cluster metrics passed (2026-12-08); GPU train/serve not yet run
 - **Files:** `panels/13_the_whole_stack/fsx_pvc.yaml`, `panels/13_the_whole_stack/podmonitor.yaml`, `panels/13_the_whole_stack/run_whole_stack.sh`

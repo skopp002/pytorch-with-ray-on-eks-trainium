@@ -10,10 +10,10 @@ Enter the layer whose entire job is the thing PyTorch just complained about.
 - **Ray:** Died? I reprovision it, re-form the group, resume from the last checkpoint.
 
 ## THE FACTS (claims the code must stay consistent with)
-Ray Train's TorchTrainer launches one worker per GPU and sets up the torch process group. FailureConfig(max_failures) reprovisions and resumes from the latest checkpoint — what plain DDP can't.
+Ray Train's `TorchTrainer` launches one worker per GPU (`ScalingConfig`) and sets up the torch process group for you. With `RunConfig(failure_config=FailureConfig(max_failures=N))`, Ray Train restarts the worker group and resumes from the latest checkpoint you reported with `ray.train.report(...)`, while KubeRay replaces the lost pod. Plain DDP gives you none of that out of the box.
 
 ## Acceptance
 - **Must demonstrate:** TorchTrainer + FailureConfig: an injected worker crash leads to a re-formed group that resumes from a checkpoint in S3.
-- **Checked offline by:** `tests/test_offline.py`, `tests/test_realaws_offline.py` (manifests vs CRD/eksctl schemas, no AWS)
-- **On real AWS** (the real-AWS notebook; a person runs it, never the agent): GPU panel: not yet run on AWS (needs ENABLE_GPU=True)
+- **Checked offline by:** `tests/test_offline.py`, `tests/test_aws_offline.py` (manifests vs CRD/eksctl schemas, no AWS)
+- **On AWS** (the notebook; a person runs it, never the agent): GPU panel: not yet run on AWS (needs ENABLE_GPU=True)
 - **Files:** `panels/07_ray_steps_in/ray_train_fsdp.py`, `panels/07_ray_steps_in/raycluster.yaml`, `panels/07_ray_steps_in/rayjob.yaml`

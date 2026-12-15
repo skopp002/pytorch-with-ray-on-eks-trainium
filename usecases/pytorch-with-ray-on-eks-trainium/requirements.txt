@@ -1,6 +1,6 @@
 # The notebook's venv for this use case (Python 3.12): drives AWS from your machine and runs the offline
 # tests. The panels themselves run in the cluster's images. Last verified on macOS arm64.
-#   uv venv -p 3.12 .venv && uv pip install -p .venv/bin/python pip -r requirements.txt
+#   uv venv -p 3.12 venv && uv pip install -p venv/bin/python pip -r requirements.txt
 # (`pip` itself must be in the venv: Ray's runtime_env {"pip": [...]} shells out to it.)
 
 # the stack in the comic

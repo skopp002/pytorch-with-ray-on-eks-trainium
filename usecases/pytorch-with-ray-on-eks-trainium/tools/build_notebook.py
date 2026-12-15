@@ -1,6 +1,6 @@
-"""Build who-really-runs-your-training-job.ipynb: the comic's panels on REAL AWS (billable).
+"""Build who-really-runs-your-training-job.ipynb: the 13 panels, each run on AWS (billable).
 
-    python tools/build_real_notebook.py        # writes the notebook, never executes it
+    python tools/build_notebook.py        # writes the notebook, never executes it
 
 It creates a real EKS cluster with GPU and Trainium node groups in the account you name, runs every panel there, and tears it all down. Nothing is
 created until you set CREATE_CLUSTER = True and type your account id into CONFIRM_ACCOUNT.
@@ -14,6 +14,9 @@ from pathlib import Path
 import nbformat as nbf
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from comic import story  # noqa: E402
+
 NB = ROOT / "who-really-runs-your-training-job.ipynb"
 cells: list = []
 
@@ -37,35 +40,29 @@ def gpu_cell(panel: str, src: str) -> None:
 
 
 def panel_header(n: int, title: str, goal: str) -> None:
-    md(f"---\n## {n} · {title}\n> **You'll learn:** {goal}")
-    py(f"story.show({n})", hide=True)
+    """The panel image (a relative path, so it renders on GitHub too), its facts, and what the cell shows."""
+    p = story.PANELS[n]
+    assert p["title"] == title, (n, p["title"], title)
+    img = story.art(n).relative_to(ROOT).as_posix()
+    md(f"---\n## {n} · {title}\n![Panel {n}: {p['subtitle']}]({img})\n\n"
+       f"> **The facts:** {p['facts']}\n\n**On AWS:** {goal[0].upper() + goal[1:]}")
 
 
 # =============================================================================== intro
-py("""
-# Kernel check: this notebook needs the use case's .venv (torch, ray, boto3, yaml).
-import os, sys
-from pathlib import Path
-here = next((p for p in [Path.cwd(), *Path.cwd().parents] if (p / "comic" / "realaws.py").exists()), None)
-assert here, f"Open this notebook from usecases/pytorch-with-ray-on-eks-trainium (cwd is {Path.cwd()})"
-os.chdir(here); sys.path.insert(0, str(here))
-missing = [m for m in ("torch", "ray", "boto3", "yaml") if __import__("importlib.util").util.find_spec(m) is None]
-assert not missing, (f"Wrong kernel: {sys.executable} has no {missing}. Pick 'Python 3.12 (comic-ray .venv)' -- see README.")
-from comic import story
-story.show_cover()
-""", hide=True)
-md("""
-# Who Really Runs Your Training Job? — on real AWS
-### The comic's 13 panels on a real Amazon EKS cluster with NVIDIA GPU and AWS Trainium2 nodes
+md(f"""
+# {story.TITLE} — on real AWS
+{story.BLURB}
+
+### 13 panels on a real Amazon EKS cluster with AWS Trainium2 and, optionally, NVIDIA GPU nodes
 
 > ☁️ **This creates billable resources in your account.** Your laptop only drives AWS (`eksctl`, `kubectl`, `helm`,
 > `ray job submit` through port-forwards); every panel runs on the EKS nodes.
 >
-> 🧪 **Step-by-step test instructions** (prerequisites, what each cell should print, troubleshooting): [README → Testing the real-AWS notebook end to end](README.md#testing-the-real-aws-notebook-end-to-end).
+> 🧪 **Step by step** (prerequisites, cost, troubleshooting): [README → Running it](README.md#running-it).
 
 **What it builds** (all in one region, all tagged `project=who-really-runs-your-training-job`):
 
-| | `SIZE="small"` (default) | `SIZE="comic"` (the comic's cluster) |
+| | `SIZE="small"` (default) | `SIZE="comic"` (full size, as in the story) |
 |---|---|---|
 | system node (both Ray heads) | 1 × m7i.2xlarge | 1 × m7i.2xlarge |
 | GPU workers | 1 × g5.12xlarge (4 × A10G) | 2 × p5.48xlarge (8 × H100, 32 EFA) |
@@ -76,7 +73,7 @@ The preflight cell prints **live on-demand prices** for your region. `small` is 
 `comic` costs hundreds of dollars per hour and usually needs Capacity Blocks or ODCRs.
 
 **Safety model**
-* Every command uses the AWS profile you set below, and a **private kubeconfig** (`.state/real/kubeconfig`).
+* Every command uses the AWS profile you set below, and a **private kubeconfig** (`.state/aws/kubeconfig`).
   Your `~/.kube/config` and its contexts are never read or changed.
 * Cells up to *Preflight* are **read-only**. Creation happens only when `CREATE_CLUSTER = True` **and**
   `CONFIRM_ACCOUNT` equals the account preflight prints. Until then the *Create* cell stops "Run all" on purpose.
@@ -97,10 +94,21 @@ the TorchNeuron backend on Trainium, and a real Prometheus endpoint on the Ray h
 > panels 1, 3, 4, 5, 12 (Ray Train, 4 workers × 1 NeuronCore) and 13, then Tear down with no leftovers. The GPU panels
 > are generated and statically checked but **not yet run on AWS**. Each cell says what it should print.
 """)
+py("""
+# Kernel check: this notebook needs the use case's venv (torch, ray, boto3, yaml).
+import os, sys
+from pathlib import Path
+here = next((p for p in [Path.cwd(), *Path.cwd().parents] if (p / "comic" / "aws.py").exists()), None)
+assert here, f"Open this notebook from the folder that holds comic/ and panels/ (cwd is {Path.cwd()})"
+os.chdir(here); sys.path.insert(0, str(here))
+missing = [m for m in ("torch", "ray", "boto3", "yaml") if __import__("importlib.util").util.find_spec(m) is None]
+assert not missing, (f"Wrong kernel: {sys.executable} has no {missing}. Select Kernel -> 'Python 3.12 (comic-ray venv)' "
+                     f"or the interpreter {here / 'venv' / 'bin' / 'python'} (README: Setup).")
+""", hide=True)
 
 md("## 0 · Settings (edit these)")
 py("""
-PROFILE          = ""            # AWS CLI profile, e.g. "my-sandbox". Empty = use $AWS_PROFILE from the kernel's env
+PROFILE          = "default"     # AWS CLI profile (~/.aws/config), e.g. "my-sandbox". "" = $AWS_PROFILE from the kernel's env
 REGION           = "ap-southeast-4"  # Melbourne: trn2.3xlarge Spot (score 9/10 on 2026-12-08), no g5. With GPUs:
                                      # sa-east-1 has g5 + trn2 in one AZ; "comic" size: try us-east-2.
 CLUSTER          = "comic-ray"
@@ -118,7 +126,7 @@ TEARDOWN_AT_END  = True          # delete everything in the last section
 """)
 py("""
 import json, os, time
-from comic import realaws, style
+from comic import aws, style
 from comic.run import sh
 
 
@@ -127,6 +135,13 @@ def gpu_skipped(panel):
           "See the note at the top of the notebook for how to run it.")
 
 import subprocess
+_saved = aws.STATE / "settings.json"          # written at Create: which account the running cluster is in
+if not PROFILE and _saved.exists():
+    PROFILE = json.loads(_saved.read_text()).get("profile", "")
+    print(f"PROFILE not set in the cell: using {PROFILE!r}, saved when this cluster was created ({_saved.name})")
+if _saved.exists() and PROFILE != (_was := json.loads(_saved.read_text()).get("profile")) and _was:
+    print(f"⚠️ PROFILE={PROFILE!r}, but the running cluster was created with {_was!r}. Tear down needs that profile: "
+          f"set PROFILE = {_was!r} (or \"\").")
 if not PROFILE and os.environ.get("AWS_PROFILE"):
     PROFILE = os.environ["AWS_PROFILE"]
     print(f"PROFILE not set in the cell: using AWS_PROFILE={PROFILE} from the kernel's environment")
@@ -143,9 +158,9 @@ if who.returncode:
     raise RuntimeError(f"profile {PROFILE!r} can't authenticate: {who.stderr.strip()[:300]}\\n"
                        f"Run in a terminal:  aws sso login --profile {PROFILE}   (or aws login), then re-run this cell.")
 print(f"profile    : {PROFILE} -> {who.stdout.strip()}")
-S = realaws.Settings(profile=PROFILE, region=REGION, cluster=CLUSTER, size=SIZE,
+S = aws.Settings(profile=PROFILE, region=REGION, cluster=CLUSTER, size=SIZE,
                      enable_gpu=ENABLE_GPU, enable_trainium=ENABLE_TRAINIUM, spot=SPOT, node_az=NODE_AZ or None)
-E = realaws.env(S)                                  # real account, private kubeconfig, no ambient AWS_* settings
+E = aws.env(S)                                  # real account, private kubeconfig, no ambient AWS_* settings
 print("node groups:", S.groups)
 print("kubeconfig :", E["KUBECONFIG"], "(private to this notebook)")
 """)
@@ -157,7 +172,7 @@ your **EC2 vCPU quotas**, the supported EKS versions, and **live hourly prices**
 Nothing is created.
 """)
 py("""
-PRE = realaws.preflight(S)
+PRE = aws.preflight(S)
 low = [name for name, (have, need, ok) in PRE["quotas"].items() if not ok]
 if low:
     print("\\n⚠️ raise these quotas first (Service Quotas console, EC2):", low)
@@ -167,13 +182,13 @@ The manifests this notebook will apply, rendered for your sizes from **EC2's own
 Neuron devices and cores, EFA interfaces, vCPU and memory. They're the panel 5, 7 and 12 manifests, filled in.
 """)
 py("""
-FILES = realaws.write_manifests(S, PRE)
-style.code(".state/real/cluster.yaml", lines=80, note="eksctl: node groups only, plus IRSA for S3 (panel 5)")
+FILES = aws.write_manifests(S, PRE)
+style.code(".state/aws/cluster.yaml", lines=80, note="eksctl: node groups only, plus IRSA for S3 (panel 5)")
 """)
 py("""
 for f in ("raycluster-gpu.yaml", "raycluster-trn.yaml"):
-    if (realaws.STATE / f).exists():
-        style.code(f".state/real/{f}", lines=90, note="KubeRay RayCluster (panels 7, 12)")
+    if (aws.STATE / f).exists():
+        style.code(f".state/aws/{f}", lines=90, note="KubeRay RayCluster (panels 7, 12)")
 """)
 
 md("""
@@ -187,22 +202,22 @@ py("""
 assert CREATE_CLUSTER, "Stopped here on purpose: review preflight above, then set CREATE_CLUSTER = True to continue."
 assert CONFIRM_ACCOUNT == PRE["account"], f"CONFIRM_ACCOUNT must be {PRE['account']} (the account preflight showed)."
 t0 = time.time()
-realaws.create_cluster(S)
+aws.create_cluster(S)
 print(f"\\ncluster ready in {(time.time() - t0) / 60:.0f} min; estimated ${PRE['hourly_usd']:.2f}/h while it runs")
 """)
 py("""
 # Ray dashboards and Prometheus endpoints, forwarded to this laptop
 if ENABLE_GPU:
-    realaws.port_forward(S, "ray-gpu", {8265: 8265, 8080: 8080})
+    aws.port_forward(S, "ray-gpu", {8265: 8265, 8080: 8080})
 if ENABLE_TRAINIUM:
-    realaws.port_forward(S, "ray-trn", {8266: 8265, 8081: 8080})
+    aws.port_forward(S, "ray-trn", {8266: 8265, 8081: 8080})
 GPU_ADDR, TRN_ADDR = "http://127.0.0.1:8265", "http://127.0.0.1:8266"
 if ENABLE_GPU:
     t, n = S.groups["gpu"]
     GPUS_PER_NODE = sum(g["Count"] for g in PRE["info"][t]["GpuInfo"]["Gpus"]); TOTAL_GPUS = GPUS_PER_NODE * n
 if ENABLE_TRAINIUM:
     t, n = S.groups["trn"]
-    TRN_CORES = realaws.neuron_layout(PRE["info"][t])[1] * n
+    TRN_CORES = aws.neuron_layout(PRE["info"][t])[1] * n
 print({k: v for k, v in globals().items() if k in ("GPUS_PER_NODE", "TOTAL_GPUS", "TRN_CORES")})
 """)
 
@@ -256,7 +271,7 @@ md("**Expect:** only worker instances, each launched by its node group's Auto Sc
 panel_header(6, "PyTorch Wants to Do Science", "FSDP2 over NCCL on real GPUs, and the same hang when one rank goes silent.")
 md("Both runs go through a Ray job whose *driver* reserves the GPUs of one worker node (`--entrypoint-num-gpus`), so `torchrun` runs there.")
 gpu_cell("6", """
-out = realaws.job(S, ["torchrun", "--nproc-per-node", str(GPUS_PER_NODE),
+out = aws.job(S, ["torchrun", "--nproc-per-node", str(GPUS_PER_NODE),
                       "panels/06_pytorch_wants_to_do_science/fsdp_torchrun.py"],
                   entrypoint_num_gpus=GPUS_PER_NODE, keep=[r"\\[rank", r"succeeded|failed"])
 """)
@@ -265,7 +280,7 @@ md("""
 > ✅ **This job is supposed to fail.** The lesson is that the healthy ranks block in the collective, then the whole job dies.
 """)
 gpu_cell("6 (lose one rank)", """
-out = realaws.job(S, ["torchrun", "--nproc-per-node", str(GPUS_PER_NODE),
+out = aws.job(S, ["torchrun", "--nproc-per-node", str(GPUS_PER_NODE),
                       "panels/06_pytorch_wants_to_do_science/fsdp_torchrun.py",
                       "--kill-rank", str(GPUS_PER_NODE - 1), "--timeout-s", "30"],
                   entrypoint_num_gpus=GPUS_PER_NODE, keep=[r"\\[rank", r"FAILED|failed|Timeout|watchdog"], check=False)
@@ -279,7 +294,7 @@ panel_header(7, "Ray Steps In", "Ray Train fine-tuning on real GPUs, with checkp
 md("> ✅ The crash at step 60 is injected. Look for `RESUMED from checkpoint`.")
 gpu_cell("7", """
 STORAGE = f"s3://{S.bucket}/ray-results"
-out = realaws.job(S, ["python", "panels/07_ray_steps_in/ray_train_fsdp.py", "--use-gpu", "--num-workers", str(TOTAL_GPUS),
+out = aws.job(S, ["python", "panels/07_ray_steps_in/ray_train_fsdp.py", "--use-gpu", "--num-workers", str(TOTAL_GPUS),
                       "--storage-path", STORAGE, "--kill-worker", "1", "--kill-at-step", "60"],
                   keep=[r"\\[ray-train\\] (step|worker|RESUMED|DONE|checkpoint URI)", r"health check failed"], check=False)
 assert "RESUMED from checkpoint" in out, "expected a crash + resume"
@@ -297,19 +312,19 @@ md("**Real IAM at work:** the workers wrote to S3 with the `ray-s3` service acco
 
 # =============================================================================== 8
 panel_header(8, "Ray's Two Tools: Tasks & Actors", "the same stateless/stateful split, on real pods.")
-gpu_cell("8", 'out = realaws.job(S, ["python", "panels/08_tasks_and_actors/tasks_and_actors.py"], keep=[r"^\\[(task|actor)\\]", "SUCCESS"])')
+gpu_cell("8", 'out = aws.job(S, ["python", "panels/08_tasks_and_actors/tasks_and_actors.py"], keep=[r"^\\[(task|actor)\\]", "SUCCESS"])')
 
 # =============================================================================== 9
 panel_header(9, "Ray Serve Takes It Live", "Serve replicas loading panel 7's checkpoint from real S3, and autoscaling under load.")
 gpu_cell("9", """
-out = realaws.job(S, ["python", "panels/09_ray_serve_takes_it_live/serve_chat.py"], env_vars={"MODEL_URI": CKPT},
+out = aws.job(S, ["python", "panels/09_ray_serve_takes_it_live/serve_chat.py"], env_vars={"MODEL_URI": CKPT},
                   keep=[r"^\\[serve\\]", r"^SUCCESS"])
 """)
 
 # =============================================================================== 10
 panel_header(10, "The Engine Inside the Replica", "where vLLM and SGLang plug in. This edition checks the config; "
              "running the engine needs the Ray Serve LLM image.")
-py('out = sh(["panels/10_engine_inside_the_replica/serve_llm_engine.py", "--engine", "vllm", "--check"])')
+py('out = sh(["panels/10_engine_inside_the_replica/serve_llm_engine.py", "--engine", "vllm", "--check"], env=E)')
 md("""
 To run the engine itself on this cluster, apply `panels/10_engine_inside_the_replica/rayservice.yaml` with its image set
 to the AWS Ray Serve LLM DLC (`public.ecr.aws/deep-learning-containers/ray:serve-llm-cuda-*`) and a model you can
@@ -334,7 +349,7 @@ md("**Expect (DIY):** the hang-detection registration warns that there's no Hype
 # =============================================================================== 12
 panel_header(12, "The Muscle Underneath", "the same loop on real `cuda/nccl`, and Ray Train on real Trainium2 NeuronCores.")
 gpu_cell("12 (cuda/nccl half)", """
-out = realaws.job(S, ["torchrun", "--nproc-per-node", "2", "panels/12_the_muscle_underneath/device_agnostic_train.py"],
+out = aws.job(S, ["torchrun", "--nproc-per-node", "2", "panels/12_the_muscle_underneath/device_agnostic_train.py"],
                   entrypoint_num_gpus=2, keep=[r"\\[cuda", r"SUCCESS"])
 """)
 md("""
@@ -344,7 +359,7 @@ process-group backend (Neuron SDK 2.34 image). The first steps compile the graph
 """)
 py("""
 if ENABLE_TRAINIUM:
-    out = realaws.job(S, ["python", "panels/12_the_muscle_underneath/ray_on_trainium.py", "--num-workers", str(TRN_CORES),
+    out = aws.job(S, ["python", "panels/12_the_muscle_underneath/ray_on_trainium.py", "--num-workers", str(TRN_CORES),
                           "--cores-per-worker", "1", "--storage-path", f"s3://{S.bucket}/trn-results"],
                       address=TRN_ADDR, keep=[r"^\\[ray\\]", r"\\[trainium\\]", r"SUCCESS"])
     sh(["kubectl", "get", "nodes", "-l", "role=trn-worker", "-o",
@@ -366,7 +381,7 @@ for name, port in [(n, p) for n, p, on in (("ray-gpu", 8080, ENABLE_GPU), ("ray-
             "ray_serve_deployment_request_counter_total"]
     print(f"{name}: " + ", ".join(f"{f}={sum(l.startswith(f) for l in m.splitlines())}" for f in fams))
 print("dashboards: http://127.0.0.1:8265 (GPU cluster), http://127.0.0.1:8266 (Trainium cluster)")
-print("cost so far:", realaws.elapsed_cost(), f"at ≈ ${PRE['hourly_usd']:.2f}/h")
+print("cost so far:", aws.elapsed_cost(), f"at ≈ ${PRE['hourly_usd']:.2f}/h")
 """)
 md("For a persistent setup, install the Prometheus operator and apply `panels/13_the_whole_stack/podmonitor.yaml`. HyperPod does this for you (panel 11).")
 
@@ -380,17 +395,17 @@ works from a fresh kernel after running only the Settings cells.
 """)
 py("""
 if TEARDOWN_AT_END:
-    realaws.teardown(S, delete_bucket=True)
+    aws.teardown(S, delete_bucket=True)
 else:
-    print("TEARDOWN_AT_END is False: the cluster is still running and billing. Run realaws.teardown(S) when done.")
-    realaws.leftovers(S)
+    print("TEARDOWN_AT_END is False: the cluster is still running and billing. Run aws.teardown(S) when done.")
+    aws.leftovers(S)
 """)
 
 
 def build() -> nbf.NotebookNode:
     nb = nbf.v4.new_notebook()
     nb.cells = cells
-    nb.metadata = {"kernelspec": {"name": "comic-ray", "display_name": "Python 3.12 (comic-ray .venv)", "language": "python"},
+    nb.metadata = {"kernelspec": {"name": "comic-ray", "display_name": "Python 3.12 (comic-ray venv)", "language": "python"},
                    "language_info": {"name": "python"}, "title": "Who Really Runs Your Training Job? (real AWS)"}
     return nb
 

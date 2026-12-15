@@ -56,9 +56,9 @@ def test_panel_from_body_and_no_panel_means_whole_folder():
 def test_verify_when_filters():
     cmds = [v["cmd"] for v in usecase.verify_commands(usecase.resolve(REPO, ["usecase:" + UC, "panel:07"], ""))]
     assert any("test_offline.py" in c for c in cmds)
-    assert not any("build_real_notebook.py" in c for c in cmds)  # when: notebook only
+    assert not any("build_notebook.py" in c for c in cmds)  # when: notebook only
     nb = [v["cmd"] for v in usecase.verify_commands(usecase.resolve(REPO, ["usecase:" + UC, "panel:notebook"], ""))]
-    assert any("build_real_notebook.py" in c for c in nb)
+    assert any("build_notebook.py" in c for c in nb)
 
 
 @pytest.mark.parametrize("labels,body", [(["panel:../x"], ""), (["usecase:!!"], "")])

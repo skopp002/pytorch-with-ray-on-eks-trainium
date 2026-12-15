@@ -45,7 +45,10 @@ print(f"[PyTorch]    model: {sum(p.numel() for p in model.parameters()):,} param
 addr = os.environ.get("RAY_ADDRESS", "")
 if addr.startswith("http"):  # remote cluster (e.g. kubectl port-forward to a KubeRay head): ask its dashboard
     from ray.util.state import list_nodes
-    nodes = [n for n in list_nodes(address=addr, filters=[("state", "=", "ALIVE")], detail=True)]
+    # Filter ALIVE here, not with filters=[("state", "=", "ALIVE")]: Ray's State API counts `total` before a
+    # server-side filter, so a cluster that has lost pods (DEAD nodes stay in the GCS) reports a false
+    # "data truncation" error. Asking for every node keeps that check honest.
+    nodes = [n for n in list_nodes(address=addr, limit=10_000, detail=True) if n.state == "ALIVE"]
     res = {}
     for n in nodes:
         for k, v in (n.resources_total or {}).items():

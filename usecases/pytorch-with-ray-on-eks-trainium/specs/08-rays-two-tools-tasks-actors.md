@@ -9,10 +9,10 @@ One question decides which of Ray's two primitives you want.
 - **Ray:** Ask yourself one thing: does the step need to REMEMBER anything between calls? TASKS forget — fire-and-forget functions. ACTORS remember. Fine-tuning needs memory; tokenizing your tickets doesn't.
 
 ## THE FACTS (claims the code must stay consistent with)
-Ray's docs define an Actor as "essentially a stateful worker," and a Ray Train worker is a Ray Actor running your training function (Ray Tune trials too). Tasks are stateless and reused like a process pool. Anyscale built Ray for exactly this stateless + stateful mix that Spark couldn't cover.
+Ray's docs describe an actor as essentially a stateful worker (or service), created from a `@ray.remote` class; tasks are stateless `@ray.remote` functions. A Ray Train worker is an actor running your training function, and Ray Tune runs each trial as an actor too. Ray was designed at UC Berkeley's RISELab to handle both kinds of work — stateless tasks and stateful actors — in one framework.
 
 ## Acceptance
 - **Must demonstrate:** Tasks are stateless; actors keep state; a restarted actor starts over.
-- **Checked offline by:** `tests/test_offline.py`, `tests/test_realaws_offline.py` (manifests vs CRD/eksctl schemas, no AWS)
-- **On real AWS** (the real-AWS notebook; a person runs it, never the agent): GPU panel: not yet run on AWS (needs ENABLE_GPU=True)
+- **Checked offline by:** `tests/test_offline.py`, `tests/test_aws_offline.py` (manifests vs CRD/eksctl schemas, no AWS)
+- **On AWS** (the notebook; a person runs it, never the agent): GPU panel: not yet run on AWS (needs ENABLE_GPU=True)
 - **Files:** `panels/08_tasks_and_actors/tasks_and_actors.py`

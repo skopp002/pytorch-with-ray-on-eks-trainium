@@ -11,10 +11,10 @@ It works. It's also far too slow — and the fix is one layer further down.
 - **SGLang:** RadixAttention. I reuse the shared prompt prefix's KV.
 
 ## THE FACTS (claims the code must stay consistent with)
-vLLM owns the token hot path with PagedAttention (a paged KV-cache), continuous batching and prefix caching; SGLang uses RadixAttention to reuse a shared prompt prefix's KV across requests. They handle generation, not orchestration — they sit below Ray Serve, wrapped inside each replica Actor, and matter only for LLM serving. Each replica delegates generation to the engine via ray.serve.llm / build_llm_deployment. The in-engine KV-cache they manage is the same concern SageMaker HyperPod's Managed Tiered KV Cache (L1 CPU / L2 Tiered Storage) addresses at the platform level.
+vLLM owns the token hot path with PagedAttention (a paged KV cache), continuous batching, and prefix caching; SGLang's RadixAttention reuses the KV cache of shared prompt prefixes across requests. Engines handle generation, not orchestration — they sit inside each Ray Serve replica and matter only for LLM serving. Ray Serve LLM (`ray.serve.llm`, `build_llm_deployment`) wires the engine in. At the platform level, SageMaker HyperPod's Managed Tiered KV Cache keeps KV vectors in each node's CPU memory (L1) and in HyperPod Tiered Storage for cross-instance sharing (L2).
 
 ## Acceptance
 - **Must demonstrate:** ray.serve.llm LLMConfig (vLLM prefix caching / SGLang); rayservice.yaml carries the same config.
-- **Checked offline by:** `tests/test_offline.py`, `tests/test_realaws_offline.py` (manifests vs CRD/eksctl schemas, no AWS)
-- **On real AWS** (the real-AWS notebook; a person runs it, never the agent): config check only (the engines need a Linux GPU)
+- **Checked offline by:** `tests/test_offline.py`, `tests/test_aws_offline.py` (manifests vs CRD/eksctl schemas, no AWS)
+- **On AWS** (the notebook; a person runs it, never the agent): config check only (the engines need a Linux GPU)
 - **Files:** `panels/10_engine_inside_the_replica/rayservice.yaml`, `panels/10_engine_inside_the_replica/serve_llm_engine.py`

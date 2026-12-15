@@ -1,0 +1,304 @@
+"""Neuron Explorer on the comic's EKS cluster: used by neuron-explorer-supplement.ipynb. BILLABLE (the cluster is).
+
+The cluster is the one who-really-runs-your-training-job.ipynb created; nothing here creates AWS resources.
+
+    viewer_up(s)                                  # Pod `neuron-explorer` on the system node: `neuron-explorer view`
+    port_forward_viewer(s)                        # 127.0.0.1:3001 (UI) + 3002 (API): BOTH, or the UI shows no data
+    copy_profile(s, pod, "ray-worker", src, "train")   # worker pod -> viewer pod, a tar pipe through kubectl exec
+    ingest(s, "train"); summary(s, "train")       # into the viewer's data path; MFU/HFU, HBM/DMA utilization
+
+Why a pod and kubectl port-forward: `neuron-explorer view` listens on localhost only (Neuron Explorer docs, Get
+Started), and kubectl port-forward connects to the pod's own localhost, so it plays the role of the docs' SSH tunnel.
+
+Part B (inference) serves panel 10's model with vLLM-Neuron in a Pod on the Trainium node and captures prefill and
+decode through vLLM's /start_profile and /stop_profile (the neuron-framework-profiling-vllm-neuron skill's method 1).
+The Trainium RayCluster's workers hold every Neuron device, so they are scaled to 0 first and restored after.
+Not run on hardware yet: the vLLM-Neuron image is yours to choose (VLLM_IMAGE in the notebook).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import signal
+import subprocess
+import time
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+
+from . import aws
+
+VIEWER = "neuron-explorer"
+VLLM = "vllm-neuron"
+PROFILES = "/profiles"           # in the viewer pod: one folder per capture, named like the display name
+DATA = "/data"                   # the viewer's --data-path (processed profiles)
+# Panel 10's defaults (serve_llm_engine.py): the same model, name and shared system prompt.
+MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
+MODEL_ID = "support-assistant"
+SYSTEM_PROMPT = "You are the support assistant for Example Corp. Answer in one sentence."
+LABELS = {"project": "who-really-runs-your-training-job", "part": "neuron-explorer"}
+
+_PATH = "export PATH=/opt/aws/neuron/bin:$PATH"      # aws-neuronx-tools' bin dir, in case the image's PATH lacks it
+VIEWER_START = f"""{_PATH}
+if ! command -v neuron-explorer >/dev/null; then
+  echo "neuron-explorer is not in this image: it comes with aws-neuronx-tools (Neuron SDK >= 2.27)" >&2; exit 3
+fi
+neuron-explorer --version
+mkdir -p {PROFILES} {DATA}
+exec neuron-explorer view --data-path {DATA}"""
+
+
+def _kubectl(s: aws.Settings, *args: str, check: bool = True, quiet: bool = True, input: str | None = None) -> str:
+    return aws.run(s, ["kubectl", *args], check=check, quiet=quiet, input=input)
+
+
+def _apply(s: aws.Settings, doc: dict) -> None:
+    _kubectl(s, "apply", "-f", "-", input=json.dumps(doc), quiet=False)
+
+
+_MINE: list[int] = []      # port-forwards this module started (the main notebook's stay up)
+
+
+def _remember(p: subprocess.Popen) -> None:
+    """Track it here, and in aws's list too so the main notebook's teardown stops it as well."""
+    _MINE.append(p.pid)
+    pids = json.loads(aws._PF.read_text()) if aws._PF.exists() else []
+    aws._PF.write_text(json.dumps(pids + [p.pid]))
+
+
+def stop_port_forwards() -> None:
+    for pid in _MINE:
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+    _MINE.clear()
+
+
+# --------------------------------------------------------------------------- the viewer
+def viewer_pod() -> dict:
+    """`neuron-explorer view` in the Neuron image (it ships aws-neuronx-tools), on the system node: no Neuron
+    device needed to process and serve profiles, and the Trainium node's CPUs belong to the Ray workers."""
+    listening = ["bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/3001 && exec 4<>/dev/tcp/127.0.0.1/3002"]
+    return {
+        "apiVersion": "v1", "kind": "Pod",
+        "metadata": {"name": VIEWER, "labels": {**LABELS, "app": VIEWER}},
+        "spec": {
+            "nodeSelector": {"role": "system"},
+            "restartPolicy": "Always",
+            "containers": [{
+                "name": "explorer", "image": aws.TRN_IMAGE,
+                "command": ["/bin/bash", "-lc", "--"], "args": [VIEWER_START],
+                "ports": [{"containerPort": 3001, "name": "ui"}, {"containerPort": 3002, "name": "api"}],
+                # localhost-only server: probe from inside the pod, not with tcpSocket on the pod IP
+                "readinessProbe": {"exec": {"command": listening}, "periodSeconds": 5, "failureThreshold": 60},
+                "resources": {"requests": {"cpu": "1", "memory": "4Gi"}, "limits": {"cpu": "3", "memory": "12Gi"}},
+                "volumeMounts": [{"name": "profiles", "mountPath": PROFILES}, {"name": "data", "mountPath": DATA}]}],
+            "volumes": [{"name": "profiles", "emptyDir": {}}, {"name": "data", "emptyDir": {}}]}}
+
+
+def viewer_up(s: aws.Settings, timeout_s: int = 600) -> None:
+    _apply(s, viewer_pod())
+    out = _kubectl(s, "wait", "--for=condition=Ready", f"pod/{VIEWER}", f"--timeout={timeout_s}s", check=False)
+    if "condition met" not in out:
+        print(_kubectl(s, "logs", VIEWER, "--tail=40", check=False))
+        raise RuntimeError(f"pod/{VIEWER} not Ready after {timeout_s}s: see its log above "
+                           f"(kubectl describe pod {VIEWER} for scheduling or image problems)")
+    print(_kubectl(s, "exec", VIEWER, "--", "bash", "-lc", f"{_PATH}; neuron-explorer --version").strip())
+
+
+def port_forward_viewer(s: aws.Settings, ui: int = 3001, api: int = 3002) -> None:
+    """Both ports. The UI calls the API at localhost:3002 from your browser, so keep the same numbers."""
+    p = subprocess.Popen(["kubectl", "port-forward", f"pod/{VIEWER}", f"{ui}:3001", f"{api}:3002"], env=aws.env(s),
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    _remember(p)
+    for _ in range(30):
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{ui}/", timeout=2)
+            print(f"Neuron Explorer: http://127.0.0.1:{ui}/  (API on 127.0.0.1:{api})")
+            return
+        except Exception:
+            time.sleep(1)
+    print(f"warning: the Neuron Explorer UI isn't answering on 127.0.0.1:{ui} yet")
+
+
+def copy_profile(s: aws.Settings, pod: str, container: str, src_dir: str, name: str) -> None:
+    """Stream ``src_dir`` from ``pod`` into the viewer's /profiles/<name> (kubectl exec | kubectl exec, no S3)."""
+    dst = f"{PROFILES}/{name}"
+    e = aws.env(s)
+    src = subprocess.Popen(["kubectl", "exec", pod, "-c", container, "--", "tar", "czf", "-", "-C", src_dir, "."],
+                           env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    dst_p = subprocess.Popen(["kubectl", "exec", "-i", VIEWER, "--", "sh", "-c",
+                              f"rm -rf {shlex.quote(dst)} && mkdir -p {shlex.quote(dst)} && tar xzf - -C {shlex.quote(dst)}"],
+                             env=e, stdin=src.stdout, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    src.stdout.close()
+    out, _ = dst_p.communicate(timeout=1800)
+    err = src.stderr.read().decode()
+    src.wait(timeout=60)
+    if src.returncode or dst_p.returncode:
+        raise RuntimeError(f"copy {pod}:{src_dir} -> {VIEWER}:{dst} failed: {err.strip()} {out.strip()}")
+    print(_kubectl(s, "exec", VIEWER, "--", "sh", "-c", f"du -sh {shlex.quote(dst)}; "
+                   f"find {shlex.quote(dst)} -type f | sed 's|.*/||' | sort | uniq -c | sort -rn | head -12").rstrip())
+
+
+def ingest(s: aws.Settings, name: str) -> str:
+    """`neuron-explorer view -d <dir> --ingest-only` into the running server's data path; prints the profile link."""
+    return _kubectl(s, "exec", VIEWER, "--", "bash", "-lc",
+                    f"{_PATH}; neuron-explorer view -d {PROFILES}/{name} --ingest-only --display-name {name} "
+                    f"--data-path {DATA}", quiet=False)
+
+
+def summary(s: aws.Settings, name: str) -> str:
+    """The Summary page as text: MFU/HFU, HBM and DMA bandwidth utilization (HBU/MBU), arithmetic intensity."""
+    return _kubectl(s, "exec", VIEWER, "--", "bash", "-lc",
+                    f"{_PATH}; neuron-explorer view -d {PROFILES}/{name} --output-format summary-text",
+                    quiet=False, check=False)
+
+
+# --------------------------------------------------------------------------- part B: vLLM-Neuron inference
+def scale_trn_workers(s: aws.Settings, n: int) -> None:
+    """The ray-trn worker pods request every Neuron device on their node: 0 frees them for the vLLM pod."""
+    patch = [{"op": "replace", "path": f"/spec/workerGroupSpecs/0/{k}", "value": n} for k in ("replicas", "minReplicas")]
+    _kubectl(s, "patch", "raycluster", "ray-trn", "--type", "json", "-p", json.dumps(patch), quiet=False)
+    if n == 0:
+        _kubectl(s, "wait", "--for=delete", "pod", "-l", "ray.io/cluster=ray-trn,ray.io/node-type=worker",
+                 "--timeout=600s", check=False, quiet=False)
+
+
+def vllm_args(model: str, tp: int, max_model_len: int, max_num_seqs: int) -> list[str]:
+    """`vllm serve` with the Neuron profiler mounted on /start_profile and /stop_profile. "cuda" is not a typo:
+    it's the ProfilerKind slot vLLM-Neuron reinterprets. max_iterations >= 2, or collectives come out empty."""
+    neuron_profiler = {"activities": ["device_profile", "system_profile"], "output_dir": f"{PROFILES}/raw"}
+    return ["vllm", "serve", model, "--host", "0.0.0.0", "--port", "8000", "--served-model-name", MODEL_ID,
+            "--tensor-parallel-size", str(tp), "--max-model-len", str(max_model_len),
+            "--max-num-seqs", str(max_num_seqs),
+            "--additional-config", json.dumps({"neuron_profiler": neuron_profiler}),
+            "--profiler-config", json.dumps({"profiler": "cuda", "delay_iterations": 0, "max_iterations": 2})]
+
+
+def vllm_pod(s: aws.Settings, pre: dict, image: str, model: str = MODEL, tp: int = 1,
+             max_model_len: int = 2048, max_num_seqs: int = 8) -> dict:
+    t, _ = s.groups["trn"]
+    it = pre["info"][t]
+    devices, cores = aws.neuron_layout(it)
+    if tp > cores:
+        raise ValueError(f"tensor parallel {tp} > {cores} logical NeuronCores on one {t}")
+    return {
+        "apiVersion": "v1", "kind": "Pod",
+        "metadata": {"name": VLLM, "labels": {**LABELS, "app": VLLM}},
+        "spec": {
+            "nodeSelector": {"role": "trn-worker"}, "restartPolicy": "Never",
+            "tolerations": [{"key": "aws.amazon.com/neuron", "operator": "Exists", "effect": "NoSchedule"}],
+            "containers": [{
+                "name": "vllm", "image": image, "command": vllm_args(model, tp, max_model_len, max_num_seqs),
+                "env": [{"name": "NEURON_LOGICAL_NC_CONFIG", "value": str(aws.LNC)},
+                        {"name": "HF_HOME", "value": "/models"},
+                        # workers get time to flush their trace buffers on stop (else zero-byte .pb files)
+                        {"name": "VLLM_NEURON_WORKER_TERMINATION_TIMEOUT", "value": "60"}],
+                "ports": [{"containerPort": 8000, "name": "http"}],
+                # first start downloads the model and compiles the NEFFs: give it up to 45 min
+                "startupProbe": {"httpGet": {"path": "/health", "port": 8000}, "periodSeconds": 15,
+                                 "failureThreshold": 180},
+                "readinessProbe": {"httpGet": {"path": "/health", "port": 8000}, "periodSeconds": 10},
+                "resources": aws._worker_resources(it, {"aws.amazon.com/neuron": str(devices)}),
+                "volumeMounts": [{"name": "dshm", "mountPath": "/dev/shm"}, {"name": "models", "mountPath": "/models"},
+                                 {"name": "profiles", "mountPath": PROFILES}]}],
+            "volumes": [{"name": "dshm", "emptyDir": {"medium": "Memory", "sizeLimit": "16Gi"}},
+                        {"name": "models", "emptyDir": {}}, {"name": "profiles", "emptyDir": {}}]}}
+
+
+def vllm_up(s: aws.Settings, doc: dict, timeout_s: int = 2700) -> None:
+    _apply(s, doc)
+    out = _kubectl(s, "wait", "--for=condition=Ready", f"pod/{VLLM}", f"--timeout={timeout_s}s", check=False)
+    if "condition met" not in out:
+        print(_kubectl(s, "logs", VLLM, "--tail=60", check=False))
+        raise RuntimeError(f"pod/{VLLM} not Ready after {timeout_s}s: see its log above")
+
+
+def port_forward_vllm(s: aws.Settings, port: int = 8010) -> None:
+    p = subprocess.Popen(["kubectl", "port-forward", f"pod/{VLLM}", f"{port}:8000"], env=aws.env(s),
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    _remember(p)
+    for _ in range(30):
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2)
+            print(f"vLLM-Neuron: http://127.0.0.1:{port}/v1/chat/completions")
+            return
+        except Exception:
+            time.sleep(1)
+    print(f"warning: vLLM isn't answering on 127.0.0.1:{port} yet")
+
+
+def _post(url: str, body: dict | None = None, timeout: int = 600) -> dict:
+    req = urllib.request.Request(url, data=json.dumps(body or {}).encode(), method="POST",
+                                 headers={"content-type": "application/json"})
+    raw = urllib.request.urlopen(req, timeout=timeout).read()
+    return json.loads(raw) if raw.strip().startswith(b"{") else {}
+
+
+def chat(port: int, question: str, max_tokens: int) -> dict:
+    t0 = time.time()
+    r = _post(f"http://127.0.0.1:{port}/v1/chat/completions",
+              {"model": MODEL_ID, "max_tokens": max_tokens, "ignore_eos": True,
+               "messages": [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": question}]})
+    return {"s": time.time() - t0, "tokens": r.get("usage", {}).get("completion_tokens", 0)}
+
+
+def _sessions(s: aws.Settings) -> set[str]:
+    """Session dirs under the vLLM profiler's output_dir: <instance>_pid_<pid>/<timestamp>, unknowable in advance."""
+    out = _kubectl(s, "exec", VLLM, "--", "sh", "-c",
+                   f"mkdir -p {PROFILES}/raw; find {PROFILES}/raw -mindepth 2 -maxdepth 2 -type d", check=False)
+    return {l for l in out.splitlines() if l.startswith(f"{PROFILES}/raw/")}
+
+
+def _collect(s: aws.Settings, before: set[str], phase: str, wait_s: int = 180) -> str:
+    """Wait for the new session's device trace, then move it to /profiles/<phase> in the vLLM pod."""
+    dst = f"{PROFILES}/{phase}"
+    for _ in range(wait_s // 5):
+        new = sorted(_sessions(s) - before)
+        if new and "ntff" in _kubectl(s, "exec", VLLM, "--", "sh", "-c",
+                                      f"find {' '.join(new)} -name '*.ntff' -size +0", check=False):
+            moves = "; ".join(f"mkdir -p {dst}/{n.split('/')[-2]} && mv {n} {dst}/{n.split('/')[-2]}/" for n in new)
+            _kubectl(s, "exec", VLLM, "--", "sh", "-c", f"rm -rf {dst}; {moves}")
+            return dst
+        time.sleep(5)
+    raise RuntimeError(f"no device trace from the {phase} capture after {wait_s}s: "
+                       f"kubectl logs {VLLM} | grep -i profil (zero-byte traces: HBM headroom; see the skill's traps)")
+
+
+def capture_prefill(s: aws.Settings, port: int) -> str:
+    """Arm while idle, one request with 1 output token, stop: the trace is (almost only) prefill."""
+    before = _sessions(s)
+    _post(f"http://127.0.0.1:{port}/start_profile")
+    chat(port, "How do I reset my password? I tried the link in the email and it says expired.", 1)
+    _post(f"http://127.0.0.1:{port}/stop_profile")
+    return _collect(s, before, "vllm-prefill")
+
+
+def capture_decode(s: aws.Settings, port: int, batch: int, max_tokens: int = 256) -> tuple[str, dict]:
+    """``batch`` requests in flight, arm once they're decoding, stop. Also the client's view: tokens/s."""
+    questions = [f"Customer #{i}: my order hasn't arrived and the tracking page is blank. What now?" for i in range(batch)]
+    before = _sessions(s)
+    t0 = time.time()
+    with ThreadPoolExecutor(batch) as pool:
+        futs = [pool.submit(chat, port, q, max_tokens) for q in questions]
+        time.sleep(3)                              # past the prefills: the batch is decoding
+        _post(f"http://127.0.0.1:{port}/start_profile")
+        time.sleep(2)
+        _post(f"http://127.0.0.1:{port}/stop_profile")
+        res = [f.result() for f in futs]
+    wall = time.time() - t0
+    toks = sum(r["tokens"] for r in res)
+    client = {"requests": batch, "completion_tokens": toks, "wall_s": round(wall, 2),
+              "tokens_per_s": round(toks / wall, 1), "per_request_tokens_per_s":
+              round(sum(r["tokens"] / r["s"] for r in res if r["s"]) / len(res), 1)}
+    return _collect(s, before, "vllm-decode"), client
+
+
+# --------------------------------------------------------------------------- clean up
+def cleanup(s: aws.Settings, trn_workers: int) -> None:
+    """Delete the viewer and vLLM pods, give ray-trn its workers back. The cluster itself: the main notebook."""
+    stop_port_forwards()
+    _kubectl(s, "delete", "pod", VIEWER, VLLM, "--ignore-not-found", "--wait=false", quiet=False, check=False)
+    scale_trn_workers(s, trn_workers)

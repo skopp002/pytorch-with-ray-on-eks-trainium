@@ -1,9 +1,9 @@
 """Re-record the real EC2/EKS answers the offline tests use (tests/data/aws_facts.json). Read-only calls only.
 
-    .venv/bin/python tools/record_aws_facts.py --profile <profile>
+    venv/bin/python tools/record_aws_facts.py --profile <profile>
 
 Records instance-type facts (vCPU, memory, GPU, Neuron, network/EFA) and AZ offerings for the instance types in
-comic.realaws.SIZES, in the regions the tests use, plus the EKS versions each region offers. No account data.
+comic.aws.SIZES, in the regions the tests use, plus the EKS versions each region offers. No account data.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from comic.realaws import SIZES  # noqa: E402
+from comic.aws import SIZES  # noqa: E402
 
 REGIONS = ("ap-southeast-4", "sa-east-1", "us-east-2")      # the default region + the two the tests compare
 KEEP = ("InstanceType", "VCpuInfo", "MemoryInfo", "GpuInfo", "NeuronInfo", "NetworkInfo", "ProcessorInfo")

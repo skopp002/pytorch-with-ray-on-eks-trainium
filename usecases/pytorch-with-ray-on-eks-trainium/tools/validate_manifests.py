@@ -68,10 +68,10 @@ def crd_schema(api, kind):
 def cluster_reachable():
     """Server dry-run only against a cluster you chose explicitly -- never the ambient ~/.kube/config.
 
-    Only with --kubeconfig PATH on the command line (e.g. the real-AWS notebook's .state/real/kubeconfig).
+    Only with --kubeconfig PATH on the command line (e.g. the notebook's .state/aws/kubeconfig).
     """
     if "--kubeconfig" not in sys.argv:
-        print("  (no server dry-run: pass --kubeconfig PATH, e.g. .state/real/kubeconfig)")
+        print("  (no server dry-run: pass --kubeconfig PATH, e.g. .state/aws/kubeconfig)")
         return False
     os.environ["KUBECONFIG"] = sys.argv[sys.argv.index("--kubeconfig") + 1]
     return subprocess.run(["kubectl", "get", "--raw=/readyz", "--request-timeout=10s"],

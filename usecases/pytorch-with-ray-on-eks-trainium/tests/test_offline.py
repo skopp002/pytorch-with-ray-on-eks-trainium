@@ -4,17 +4,20 @@ import re
 
 import pytest
 
-from comic import story, style
+from comic import story
 from comic.tiny_decoder import TinyDecoder, batch, decode, encode
 
 
 @pytest.mark.parametrize("n", range(1, 14))
-def test_every_comic_panel_renders(n):
-    p = story.PANELS[n]
-    html = style.panel_html(n, p["title"], p["subtitle"], narrator=p["narrator"], bubbles=p["bubbles"],
-                            diagram=p.get("diagram", ""), facts=p["facts"], badge=p.get("badge"))
-    assert f"{n} · " in html and "THE FACTS" in html
-    assert html.count("flex:1;height:4px") == 13          # the 13-segment progress bar
+def test_every_panel_has_its_image_and_facts_in_the_notebook(n):
+    import json
+
+    img = story.art(n)
+    assert img.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n", img
+    nb = json.loads((img.parents[2] / "who-really-runs-your-training-job.ipynb").read_text())
+    cell = next(c for c in nb["cells"] if "".join(c["source"]).startswith(f"---\n## {n} · "))
+    text = "".join(cell["source"])
+    assert f"(comic/art/{img.name})" in text and story.PANELS[n]["facts"] in text
 
 
 def test_tiny_decoder_trains_a_step():
