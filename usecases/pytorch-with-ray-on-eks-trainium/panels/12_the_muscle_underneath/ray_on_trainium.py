@@ -18,7 +18,11 @@ On real Trainium this uses the native path that Neuron SDK 2.33+ provides (no to
 Ran on trn2.3xlarge (Spot, ap-southeast-4c) on 2026-12-08 through the notebook: 4 Ray Train
 workers x 1 logical NeuronCore. Without Neuron cores it falls back to the same loop on CPU/gloo.
 
-``--profile-dir DIR`` (neuron-explorer-supplement.ipynb) adds ``--profile-steps`` steps after the warm-up and
+At the end every rank gathers the FSDP2 shards into one full state dict on the host and rank 0 reports it as a Ray
+Train checkpoint (``state.pt``, the format panel 9 loads), so part 2 can serve the model on the same NeuronCores.
+The gather is new and not yet run on hardware.
+
+``--profile-dir DIR`` (part-3-neuron-explorer.ipynb) adds ``--profile-steps`` steps after the warm-up and
 records rank 0's with torch.profiler + NeuronConfig (comic/neuron_profile.py) for Neuron Explorer; SUCCESS then
 also needs the device trace, NEFFs and system trace on disk. Not run on hardware yet; the CPU path has an offline test (tests/test_explorer_offline.py).
 """
@@ -94,14 +98,22 @@ def train_func(config):
                 step()
             if sync:
                 sync()
-    if rank == 0 and "profile_complete" in report:
-        # Ray Train v2 hands the driver only metrics that came with a checkpoint (Result.metrics), so rank 0 attaches
-        # a tiny one; without it main() can't see whether the capture is complete.
+    # The trained weights, for panel 9 (Ray Serve on Trainium). A collective: every rank takes part in the gather.
+    if config["neuron"]:
+        from torch.distributed.checkpoint.state_dict import StateDictOptions, get_model_state_dict
+        state = get_model_state_dict(model, options=StateDictOptions(full_state_dict=True, cpu_offload=True))
+    else:
+        state = {k: v.cpu() for k, v in model.module.state_dict().items()}
+    if rank == 0:
+        # Ray Train v2 hands the driver only metrics that came with a checkpoint (Result.metrics), so the profile
+        # result rides along in the same checkpoint.
         import json
         import tempfile
         with tempfile.TemporaryDirectory() as d:
-            with open(os.path.join(d, "profile.json"), "w") as f:
-                json.dump(report, f)
+            torch.save({"model": state, "step": config["steps"] - 1}, os.path.join(d, "state.pt"))
+            if "profile_complete" in report:
+                with open(os.path.join(d, "profile.json"), "w") as f:
+                    json.dump(report, f)
             ray.train.report(report, checkpoint=ray.train.Checkpoint.from_directory(d))
     else:
         ray.train.report(report)
@@ -139,6 +151,8 @@ def main():
     ).fit()
     print(f"[ray] done: {args.num_workers} workers x {args.cores_per_worker} neuron_cores each "
           f"(error={result.error})")
+    if result.checkpoint:
+        print(f"[ray] model checkpoint (panel 9 serves it): {result.checkpoint.path}")
     if args.profile_dir and not (result.metrics or {}).get("profile_complete"):
         print("[profile] the capture is missing files Neuron Explorer needs (see the [profile] line above)")
         sys.exit(1)

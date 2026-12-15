@@ -1,10 +1,10 @@
-"""Neuron Explorer on the comic's EKS cluster: used by neuron-explorer-supplement.ipynb. BILLABLE (the cluster is).
+"""Neuron Explorer on the series' EKS cluster: used by part-3-neuron-explorer.ipynb. BILLABLE (the cluster is).
 
-The cluster is the one who-really-runs-your-training-job.ipynb created; nothing here creates AWS resources.
+The cluster is the one Part 1 or Part 2 created; nothing here creates AWS resources.
 
     viewer_up(s)                                  # Pod `neuron-explorer` on the system node: `neuron-explorer view`
     port_forward_viewer(s)                        # 127.0.0.1:3001 (UI) + 3002 (API): BOTH, or the UI shows no data
-    copy_profile(s, pod, "ray-worker", src, "train")   # worker pod -> viewer pod, a tar pipe through kubectl exec
+    copy_profile(s, pod, "ray-worker", src, "train")   # worker pod -> laptop (.state) -> viewer pod
     ingest(s, "train"); summary(s, "train")       # into the viewer's data path; MFU/HFU, HBM/DMA utilization
 
 Why a pod and kubectl port-forward: `neuron-explorer view` listens on localhost only (Neuron Explorer docs, Get
@@ -13,7 +13,7 @@ Started), and kubectl port-forward connects to the pod's own localhost, so it pl
 Part B (inference) serves panel 10's model with vLLM-Neuron in a Pod on the Trainium node and captures prefill and
 decode through vLLM's /start_profile and /stop_profile (the neuron-framework-profiling-vllm-neuron skill's method 1).
 The Trainium RayCluster's workers hold every Neuron device, so they are scaled to 0 first and restored after.
-Not run on hardware yet: the vLLM-Neuron image is yours to choose (VLLM_IMAGE in the notebook).
+Not run on hardware yet. VLLM_IMAGE in the notebook defaults to AWS's vLLM-Neuron DLC for the cluster's Neuron SDK.
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ import signal
 import subprocess
 import time
 import urllib.request
+from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 
 from . import aws
@@ -57,23 +58,23 @@ def _apply(s: aws.Settings, doc: dict) -> None:
     _kubectl(s, "apply", "-f", "-", input=json.dumps(doc), quiet=False)
 
 
-_MINE: list[int] = []      # port-forwards this module started (the main notebook's stay up)
+_MINE: dict[str, list[int]] = {}   # "viewer"/"vllm" -> port-forwards this module started (Part 1's and 2's stay up)
 
 
-def _remember(p: subprocess.Popen) -> None:
-    """Track it here, and in aws's list too so the main notebook's teardown stops it as well."""
-    _MINE.append(p.pid)
+def _remember(p: subprocess.Popen, kind: str) -> None:
+    """Track it here, and in aws's list too so Tear down stops it as well."""
+    _MINE.setdefault(kind, []).append(p.pid)
     pids = json.loads(aws._PF.read_text()) if aws._PF.exists() else []
     aws._PF.write_text(json.dumps(pids + [p.pid]))
 
 
-def stop_port_forwards() -> None:
-    for pid in _MINE:
-        try:
-            os.killpg(pid, signal.SIGTERM)
-        except (ProcessLookupError, PermissionError):
-            pass
-    _MINE.clear()
+def stop_port_forwards(kinds: tuple[str, ...] = ("viewer", "vllm")) -> None:
+    for kind in kinds:
+        for pid in _MINE.pop(kind, []):
+            try:
+                os.killpg(pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                pass
 
 
 # --------------------------------------------------------------------------- the viewer
@@ -112,7 +113,7 @@ def port_forward_viewer(s: aws.Settings, ui: int = 3001, api: int = 3002) -> Non
     """Both ports. The UI calls the API at localhost:3002 from your browser, so keep the same numbers."""
     p = subprocess.Popen(["kubectl", "port-forward", f"pod/{VIEWER}", f"{ui}:3001", f"{api}:3002"], env=aws.env(s),
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-    _remember(p)
+    _remember(p, "viewer")
     for _ in range(30):
         try:
             urllib.request.urlopen(f"http://127.0.0.1:{ui}/", timeout=2)
@@ -123,23 +124,63 @@ def port_forward_viewer(s: aws.Settings, ui: int = 3001, api: int = 3002) -> Non
     print(f"warning: the Neuron Explorer UI isn't answering on 127.0.0.1:{ui} yet")
 
 
-def copy_profile(s: aws.Settings, pod: str, container: str, src_dir: str, name: str) -> None:
-    """Stream ``src_dir`` from ``pod`` into the viewer's /profiles/<name> (kubectl exec | kubectl exec, no S3)."""
+def copy_profile(s: aws.Settings, pod: str, container: str, src_dir: str, name: str, *, tries: int = 3) -> Path:
+    """Copy ``src_dir`` from ``pod`` into the viewer's /profiles/<name>, keeping a copy in .state/aws/profiles/<name>.
+
+    Two hops through this laptop, because one long kubectl-exec stream between two pods breaks on large captures
+    (the device trace alone is ~60 MB): ``kubectl cp --retries`` resumes the download after a dropped stream, and
+    the upload is a plain tar into the viewer, retried from scratch (it clears the destination first).
+    """
+    import shutil
+
+    local = aws.STATE / "profiles" / name
+    shutil.rmtree(local, ignore_errors=True)
+    local.parent.mkdir(parents=True, exist_ok=True)
+    _kubectl(s, "cp", "--retries=20", "-c", container, f"{pod}:{src_dir}", str(local), quiet=False)
+    files = [f for f in local.rglob("*") if f.is_file()]
+    if not files:
+        raise RuntimeError(f"nothing copied from {pod}:{src_dir} (is the path right, and did the capture finish?)")
+    print(f"downloaded {sum(f.stat().st_size for f in files) / 1e6:.1f} MB, {len(files)} files -> {local}")
+    return upload_profile(s, local, name, tries=tries)
+
+
+def upload_profile(s: aws.Settings, local: Path, name: str, *, tries: int = 3) -> Path:
+    """A capture on this laptop -> the viewer's /profiles/<name> (a plain tar, retried from scratch)."""
+    import tarfile
+    import tempfile
+
     dst = f"{PROFILES}/{name}"
-    e = aws.env(s)
-    src = subprocess.Popen(["kubectl", "exec", pod, "-c", container, "--", "tar", "czf", "-", "-C", src_dir, "."],
-                           env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    dst_p = subprocess.Popen(["kubectl", "exec", "-i", VIEWER, "--", "sh", "-c",
-                              f"rm -rf {shlex.quote(dst)} && mkdir -p {shlex.quote(dst)} && tar xzf - -C {shlex.quote(dst)}"],
-                             env=e, stdin=src.stdout, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    src.stdout.close()
-    out, _ = dst_p.communicate(timeout=1800)
-    err = src.stderr.read().decode()
-    src.wait(timeout=60)
-    if src.returncode or dst_p.returncode:
-        raise RuntimeError(f"copy {pod}:{src_dir} -> {VIEWER}:{dst} failed: {err.strip()} {out.strip()}")
+    with tempfile.NamedTemporaryFile(suffix=".tar") as tmp:
+        with tarfile.open(tmp.name, "w") as t:          # uncompressed: the NTFF/NEFF files barely compress
+            t.add(local, arcname=".")
+        for attempt in range(1, tries + 1):
+            with open(tmp.name, "rb") as f:
+                p = subprocess.run(["kubectl", "exec", "-i", VIEWER, "--", "sh", "-c",
+                                    f"rm -rf {shlex.quote(dst)} && mkdir -p {shlex.quote(dst)} && "
+                                    f"tar xf - -C {shlex.quote(dst)}"],
+                                   env=aws.env(s), stdin=f, capture_output=True, text=True, timeout=1800)
+            if p.returncode == 0:
+                break
+            print(f"upload to {VIEWER} failed (attempt {attempt}/{tries}): {(p.stderr or p.stdout).strip()[-300:]}")
+        else:
+            raise RuntimeError(f"copy {local} -> {VIEWER}:{dst} failed {tries} times")
     print(_kubectl(s, "exec", VIEWER, "--", "sh", "-c", f"du -sh {shlex.quote(dst)}; "
                    f"find {shlex.quote(dst)} -type f | sed 's|.*/||' | sort | uniq -c | sort -rn | head -12").rstrip())
+    return local
+
+
+def restore_viewer(s: aws.Settings) -> list[str]:
+    """A new viewer with every capture this laptop kept (.state/aws/profiles/<name>), for when the viewer pod was
+    deleted (an older Clean up) or replaced: its /profiles and data path are emptyDirs, gone with the pod."""
+    viewer_up(s)
+    names = sorted(d.name for d in (aws.STATE / "profiles").glob("*") if d.is_dir() and any(d.rglob("*")))
+    for name in names:
+        upload_profile(s, aws.STATE / "profiles" / name, name)
+        ingest(s, name)
+    stop_port_forwards(("viewer",))
+    port_forward_viewer(s)
+    print(f"restored {len(names)} capture(s): {', '.join(names) or 'none on this laptop'}")
+    return names
 
 
 def ingest(s: aws.Settings, name: str) -> str:
@@ -219,7 +260,7 @@ def vllm_up(s: aws.Settings, doc: dict, timeout_s: int = 2700) -> None:
 def port_forward_vllm(s: aws.Settings, port: int = 8010) -> None:
     p = subprocess.Popen(["kubectl", "port-forward", f"pod/{VLLM}", f"{port}:8000"], env=aws.env(s),
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-    _remember(p)
+    _remember(p, "vllm")
     for _ in range(30):
         try:
             urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2)
@@ -297,8 +338,13 @@ def capture_decode(s: aws.Settings, port: int, batch: int, max_tokens: int = 256
 
 
 # --------------------------------------------------------------------------- clean up
-def cleanup(s: aws.Settings, trn_workers: int) -> None:
-    """Delete the viewer and vLLM pods, give ray-trn its workers back. The cluster itself: the main notebook."""
-    stop_port_forwards()
-    _kubectl(s, "delete", "pod", VIEWER, VLLM, "--ignore-not-found", "--wait=false", quiet=False, check=False)
+def cleanup(s: aws.Settings, trn_workers: int, teardown_viewer: bool = False) -> None:
+    """Delete the vLLM pod and give ray-trn its workers back. Neuron Explorer (pod and port-forward) stays up unless
+    ``teardown_viewer``. The cluster itself: Tear down (which also ends the viewer)."""
+    stop_port_forwards(("viewer", "vllm") if teardown_viewer else ("vllm",))
+    pods = [VIEWER, VLLM] if teardown_viewer else [VLLM]
+    _kubectl(s, "delete", "pod", *pods, "--ignore-not-found", "--wait=false", quiet=False, check=False)
     scale_trn_workers(s, trn_workers)
+    if not teardown_viewer:
+        print(f"Neuron Explorer is still up: http://127.0.0.1:3001/ (pod/{VIEWER}). After a kernel restart, re-run "
+              "the viewer cell to forward it again; explorer.cleanup(S, TRN_WORKERS, teardown_viewer=True) removes it.")

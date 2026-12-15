@@ -26,7 +26,15 @@ for ng in $(aws eks list-nodegroups --cluster-name "$CLUSTER" --region "$REGION"
     | awk '{printf "   %-12s %-15s x%-2s role=%s\n", $1, $2, $3, $4}'
 done
 
-echo ">> declaring a new cluster: data plane only"
-eksctl create cluster -f eks_cluster.yaml --dry-run > /tmp/eks_cluster.rendered.yaml
-grep -E '^\s+(name|instanceType|efaEnabled|desiredCapacity):' /tmp/eks_cluster.rendered.yaml | sed 's/^/   /'
-echo "SUCCESS (rendered config: /tmp/eks_cluster.rendered.yaml)"
+# CLUSTER_CONFIG: the eksctl config this cluster was created from (the notebook passes .state/aws/cluster.yaml).
+# Without it, render the full-size example (2 x p5.48xlarge + EFA) with eksctl --dry-run.
+if [[ -n "${CLUSTER_CONFIG:-}" ]]; then
+  echo ">> the config that declared this cluster: node groups only, no control-plane hosts"
+  RENDERED=$CLUSTER_CONFIG
+else
+  echo ">> declaring a new cluster (the full-size example): node groups only, no control-plane hosts"
+  RENDERED=/tmp/eks_cluster.rendered.yaml
+  eksctl create cluster -f eks_cluster.yaml --dry-run > "$RENDERED"
+fi
+grep -E '^\s+(name|instanceType|efaEnabled|desiredCapacity):' "$RENDERED" | sed 's/^/   /'
+echo "SUCCESS (config: $RENDERED)"

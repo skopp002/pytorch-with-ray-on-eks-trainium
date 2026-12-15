@@ -24,7 +24,7 @@ monorepo; `usecase.yaml: publish` lists what goes to the public GitHub repo (`ci
    (see the spec's "On AWS" line). Otherwise validate it statically and say "not run on hardware" in the
    docstring and the notebook.
 6. **The notebooks are generated.** Edit `tools/build_notebook.py`, `comic/aws.py` and `comic/story.py`
-   (main notebook) or `tools/build_explorer_notebook.py` and `comic/explorer.py` (Neuron Explorer supplement),
+   (Parts 1 and 2) or `tools/build_explorer_notebook.py` and `comic/explorer.py` (Part 3, Neuron Explorer),
    never the `.ipynb`, then run the builder. **Never execute the notebook or call
    `comic.aws.create_cluster`**: it creates billable resources, and only a human runs it.
 7. **Versions** are pinned in `usecase.yaml: context.pinned_versions` and `requirements.txt`. Don't

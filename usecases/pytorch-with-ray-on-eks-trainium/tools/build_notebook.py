@@ -1,9 +1,10 @@
-"""Build who-really-runs-your-training-job.ipynb: the 13 panels, each run on AWS (billable).
+"""Build the series notebooks: part-1-training.ipynb and part-2-inference.ipynb (the 13 panels, run on AWS, billable).
 
-    python tools/build_notebook.py        # writes the notebook, never executes it
+    python tools/build_notebook.py        # writes both notebooks, never executes them
 
-It creates a real EKS cluster with GPU and Trainium node groups in the account you name, runs every panel there, and tears it all down. Nothing is
-created until you set CREATE_CLUSTER = True and type your account id into CONFIRM_ACCOUNT.
+Both share one prelude (settings, preflight, create-or-reuse the EKS cluster, port-forwards) and end with Tear down;
+each runs its own panels. Part 3 (Neuron Explorer) is tools/build_explorer_notebook.py. CREATE_CLUSTER = True and
+TEARDOWN_AT_END = False by default: Run All creates the cluster (or reuses one that's already up) and leaves it running.
 """
 
 from __future__ import annotations
@@ -17,12 +18,32 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from comic import story  # noqa: E402
 
-NB = ROOT / "who-really-runs-your-training-job.ipynb"
-cells: list = []
+# The series. Panel numbers are drawn into the art, so a part's panels needn't be contiguous.
+PARTS = {
+    1: dict(file="part-1-training.ipynb", name="Training", panels=[1, 2, 3, 4, 5, 6, 7, 8, 11, 12],
+            intro="From racked servers to a fine-tuning job that survives a dead worker: who hands out the machines "
+                  "(Kubernetes, EKS), who does the math (PyTorch), who runs and heals the job (Ray Train), what "
+                  "HyperPod takes off your plate, and the accelerators underneath."),
+    2: dict(file="part-2-inference.ipynb", name="Inference", panels=[9, 10, 13],
+            intro="The fine-tuned model goes live on the same trn2 node that trained it: Ray Serve replicas, one "
+                  "NeuronCore each, load panel 12's checkpoint from S3 and autoscale (or panel 7's on GPUs), an "
+                  "inference engine (vLLM or SGLang) owns the token hot path inside each replica, and the whole "
+                  "stack is watched end to end."),
+}
+SERIES_FILES = {**{n: p["file"] for n, p in PARTS.items()}, 3: "part-3-neuron-explorer.ipynb"}
+SERIES_NAMES = {**{n: p["name"] for n, p in PARTS.items()}, 3: "Neuron Explorer"}
+NB = {n: ROOT / p["file"] for n, p in PARTS.items()}
+cells: list = []        # (section, cell): section is "prelude", a panel number, or "teardown"
+SECTION: object = "prelude"
+
+
+def series_nav(part: int) -> str:
+    return " · ".join(f"**Part {n} · {SERIES_NAMES[n]}** (this notebook)" if n == part
+                      else f"[Part {n} · {SERIES_NAMES[n]}]({SERIES_FILES[n]})" for n in SERIES_FILES)
 
 
 def md(s: str) -> None:
-    cells.append(nbf.v4.new_markdown_cell(s.strip("\n")))
+    cells.append((SECTION, nbf.v4.new_markdown_cell(s.strip("\n"))))
 
 
 def py(s: str, hide: bool = False) -> None:
@@ -30,7 +51,7 @@ def py(s: str, hide: bool = False) -> None:
     if hide:
         c.metadata["jupyter"] = {"source_hidden": True}
         c.metadata["tags"] = ["hide-input"]
-    cells.append(c)
+    cells.append((SECTION, c))
 
 
 def gpu_cell(panel: str, src: str) -> None:
@@ -39,22 +60,32 @@ def gpu_cell(panel: str, src: str) -> None:
     py(f"if not ENABLE_GPU:\n    gpu_skipped({panel!r})\nelse:\n{body}\n")
 
 
+# What each panel does on the default Trainium-only run (ENABLE_GPU = False), shown under its header.
+TRN_ONLY = {
+    1: "runs: every node, including the trn2 worker", 2: "runs on the Trainium RayCluster (`ray-trn`)",
+    3: "runs on the Trainium RayCluster (`ray-trn`)", 4: "runs (cluster-level, no accelerator needed)",
+    5: "runs (cluster-level, no accelerator needed)", 6: "⏸ GPU only (FSDP2 over NCCL): skipped",
+    7: "⏸ GPU only (Ray Train on GPUs + S3 checkpoints): skipped", 8: "runs on the Trainium RayCluster (`ray-trn`)",
+    9: "runs on the Trainium RayCluster: Serve replicas on NeuronCores, serving panel 12's checkpoint", 10: "runs (a local config check, no cluster)",
+    11: "⏸ GPU only (the DIY submit targets `ray-gpu`): skipped",
+    12: "runs: Ray Train on 4 NeuronCores, saves the model for panel 9 (the cuda/nccl half is skipped)", 13: "runs: the Trainium cluster's metrics",
+}
+
+
 def panel_header(n: int, title: str, goal: str) -> None:
     """The panel image (a relative path, so it renders on GitHub too), its facts, and what the cell shows."""
+    global SECTION
+    SECTION = n
     p = story.PANELS[n]
     assert p["title"] == title, (n, p["title"], title)
     img = story.art(n).relative_to(ROOT).as_posix()
     md(f"---\n## {n} · {title}\n![Panel {n}: {p['subtitle']}]({img})\n\n"
-       f"> **The facts:** {p['facts']}\n\n**On AWS:** {goal[0].upper() + goal[1:]}")
+       f"> **The facts:** {p['facts']}\n\n**On AWS:** {goal[0].upper() + goal[1:]}\n\n"
+       f"**Trainium-only run:** {TRN_ONLY[n]}")
 
 
 # =============================================================================== intro
 md(f"""
-# {story.TITLE} — on real AWS
-{story.BLURB}
-
-### 13 panels on a real Amazon EKS cluster with AWS Trainium2 and, optionally, NVIDIA GPU nodes
-
 > ☁️ **This creates billable resources in your account.** Your laptop only drives AWS (`eksctl`, `kubectl`, `helm`,
 > `ray job submit` through port-forwards); every panel runs on the EKS nodes.
 >
@@ -75,23 +106,29 @@ The preflight cell prints **live on-demand prices** for your region. `small` is 
 **Safety model**
 * Every command uses the AWS profile you set below, and a **private kubeconfig** (`.state/aws/kubeconfig`).
   Your `~/.kube/config` and its contexts are never read or changed.
-* Cells up to *Preflight* are **read-only**. Creation happens only when `CREATE_CLUSTER = True` **and**
-  `CONFIRM_ACCOUNT` equals the account preflight prints. Until then the *Create* cell stops "Run all" on purpose.
-* The last section tears everything down (`TEARDOWN_AT_END = True` by default) and lists anything left behind.
+* Cells up to *Preflight* are **read-only**, and preflight prints the identity and account `PROFILE` resolves to.
+  `CREATE_CLUSTER = True` by default: **Run All creates the cluster** (billing starts) or reuses one that's already up.
+  Set it to `False` to stop at the *Create* cell and review preflight first.
+* `TEARDOWN_AT_END = False` by default: the cluster **keeps running and billing** after the last panel, so the next
+  part reuses it. Set it to `True` in the last part you run (or call `aws.teardown(S)`); the last section then deletes
+  everything and lists anything left behind.
 
 **What runs for real:** Kubernetes and its kubelets (panels 1 and 4), the devices
 (`nvidia.com/gpu`, `aws.amazon.com/neuron`), real IAM (the Ray pods reach S3 through IRSA), NCCL on the GPUs,
 the TorchNeuron backend on Trainium, and a real Prometheus endpoint on the Ray head.
 
-> **Trainium-only for now.** The defaults below build the **Trainium path only** (`ENABLE_GPU = False`): one
-> trn2.3xlarge on Spot in Melbourne (`ap-southeast-4c`, ≈ $1.80/h with the system node). The **GPU panels (2, 6, 7, 8,
-> 9, 11, the CUDA half of 3, 12 and 13)** print *"skipped: needs the GPU node group"* and the run carries on. They
+> **Trainium by default, GPUs optional.** The defaults below build the **Trainium path** (`ENABLE_TRAINIUM = True`,
+> `ENABLE_GPU = False`): one trn2.3xlarge on Spot in Melbourne (`ap-southeast-4c`, ≈ $1.80/h with the system node).
+> The same trn2 node **trains** the model (panel 12, Part 1) and **serves** it (panel 9, Part 2: Ray Serve replicas on
+> NeuronCores). The **GPU-only panels (6, 7, 11, the GPU half of 9 and the CUDA half of 12)** print a skip note and the
+> run carries on; 2 and 8 need no GPU and use `ray-trn`. They
 > need a g5/p5 node group in the **same AZ** as trn2, and on 2026-12-08 no such AZ had GPU Spot capacity (sa-east-1:
 > placement score 1/10). To run them: set `ENABLE_GPU = True` and a `REGION`/`NODE_AZ` where preflight shows both
 > types offered and Spot scores ≥ 4 (or `SPOT = False` for on-demand GPUs where trn2 isn't involved).
 >
 > **Status:** the Trainium path **ran end to end on AWS on 2026-12-08** (ap-southeast-4c, trn2.3xlarge Spot): Create,
-> panels 1, 3, 4, 5, 12 (Ray Train, 4 workers × 1 NeuronCore) and 13, then Tear down with no leftovers. The GPU panels
+> panels 1, 3, 4, 5, 12 (Ray Train, 4 workers × 1 NeuronCore) and 13, then Tear down with no leftovers (panels 2 and 8 on
+> `ray-trn`, panel 12's checkpoint and serving it on NeuronCores in panel 9 are new and not yet run on hardware). The GPU panels
 > are generated and statically checked but **not yet run on AWS**. Each cell says what it should print.
 """)
 py("""
@@ -120,9 +157,8 @@ SPOT             = True          # accelerators on Spot: trn2 has no on-demand p
 NODE_AZ          = "ap-southeast-4c"  # pin the accelerator AZ (the only one with trn2.3xlarge here); "" = first shared AZ
 HYPERPOD_CLUSTER = ""            # optional: an existing Ray-enabled HyperPod cluster name for panel 11
 
-CREATE_CLUSTER   = False         # set True to create the (billable) cluster
-CONFIRM_ACCOUNT  = ""            # paste the 12-digit account id preflight prints
-TEARDOWN_AT_END  = True          # delete everything in the last section
+CREATE_CLUSTER   = True          # create the (billable) cluster, or reuse it; False = stop at Create after preflight
+TEARDOWN_AT_END  = False         # True = delete everything in the last section (set it in the last part you run)
 """)
 py("""
 import json, os, time
@@ -131,8 +167,7 @@ from comic.run import sh
 
 
 def gpu_skipped(panel):
-    print(f"⏸ panel {panel} skipped: needs the GPU node group (ENABLE_GPU = False, Trainium-only run). "
-          "See the note at the top of the notebook for how to run it.")
+    print(f"⏸ panel {panel}: GPU only, skipped as expected on a Trainium-only run (ENABLE_GPU = False).")
 
 import subprocess
 _saved = aws.STATE / "settings.json"          # written at Create: which account the running cluster is in
@@ -141,7 +176,7 @@ if not PROFILE and _saved.exists():
     print(f"PROFILE not set in the cell: using {PROFILE!r}, saved when this cluster was created ({_saved.name})")
 if _saved.exists() and PROFILE != (_was := json.loads(_saved.read_text()).get("profile")) and _was:
     print(f"⚠️ PROFILE={PROFILE!r}, but the running cluster was created with {_was!r}. Tear down needs that profile: "
-          f"set PROFILE = {_was!r} (or \"\").")
+          f"set PROFILE = {_was!r} (or \\"\\").")
 if not PROFILE and os.environ.get("AWS_PROFILE"):
     PROFILE = os.environ["AWS_PROFILE"]
     print(f"PROFILE not set in the cell: using AWS_PROFILE={PROFILE} from the kernel's environment")
@@ -199,8 +234,8 @@ and the two RayClusters. Each Ray pod `pip install`s Ray 2.58 into its image bef
 take a few minutes.
 """)
 py("""
-assert CREATE_CLUSTER, "Stopped here on purpose: review preflight above, then set CREATE_CLUSTER = True to continue."
-assert CONFIRM_ACCOUNT == PRE["account"], f"CONFIRM_ACCOUNT must be {PRE['account']} (the account preflight showed)."
+assert CREATE_CLUSTER, "CREATE_CLUSTER is False: stopped after preflight. Set it to True to create the cluster."
+print(f"creating {S.cluster} in account {PRE['account']}, {S.region} (profile {PROFILE})")
 t0 = time.time()
 aws.create_cluster(S)
 print(f"\\ncluster ready in {(time.time() - t0) / 60:.0f} min; estimated ${PRE['hourly_usd']:.2f}/h while it runs")
@@ -226,24 +261,29 @@ panel_header(1, "Racks Go In", "what the handoff looks like on a real cluster: e
              "runtime and kubelet.")
 py('out = sh("panels/01_racks_go_in/check_handoff.sh", env=E)')
 md("""
-**Expect:** one line per node (`system`, `gpu-workers`, `trn-workers`) with *Amazon Linux 2023*, a 6.x kernel, containerd,
+**Expect:** one line per node (`system` and `trn-workers`, plus `gpu-workers` with GPUs) with *Amazon Linux 2023*, a 6.x kernel, containerd,
 and a kubelet matching the EKS version, then `SUCCESS: handoff complete`.
 """)
 
 # =============================================================================== 2
 panel_header(2, "The ML Engineer Logs In", "one `ray job submit` from your laptop reaching every node of a real "
              "cluster, through a port-forward and with no SSH.")
-gpu_cell("2", 'out = sh("panels/02_ml_engineer_logs_in/submit.sh", env=E, keep=[r"^Ray sees", r"ran on node", r"^SUCCESS$", r"Job .* (submitted|succeeded)"])')
-md("**Expect:** the head pod with no accelerators, and each GPU worker pod with `{'GPU': N}`. Node names are pod IPs now, not `gpu-worker-0`.")
+py("""
+# No accelerator needed: a task on every Ray node. Trainium-only runs submit to ray-trn, otherwise to ray-gpu.
+out = sh("panels/02_ml_engineer_logs_in/submit.sh", env=E if ENABLE_GPU else {**E, "RAY_ADDRESS": TRN_ADDR},
+         keep=[r"^Ray sees", r"ran on node", r"^SUCCESS$", r"Job .* (submitted|succeeded)"])
+""")
+md("**Expect:** the head pod with no accelerators, and each worker pod with its accelerators (`{'neuron_cores': 4}` on trn2, `{'GPU': N}` on GPU workers). Node names are pod IPs, not hostnames you SSH into. On Trainium: not run on hardware yet.")
 
 # =============================================================================== 3
 panel_header(3, "Meet the Layers", "the same three questions, answered by a real Kubernetes, the model, and a real Ray cluster.")
-gpu_cell("3 (GPU cluster)", 'out = sh("panels/03_meet_the_layers/who_owns_what.py", env=E)')
 py("""
-if ENABLE_TRAINIUM:   # the Trainium RayCluster answers for itself
-    sh("panels/03_meet_the_layers/who_owns_what.py", env={**E, "RAY_ADDRESS": TRN_ADDR}, keep=[r"^\\[Ray\\]"])
+if ENABLE_TRAINIUM:   # all three layers answer: Kubernetes (every node), PyTorch (the model), Ray (ray-trn's workers)
+    out = sh("panels/03_meet_the_layers/who_owns_what.py", env={**E, "RAY_ADDRESS": TRN_ADDR})
+if ENABLE_GPU:        # the GPU RayCluster: only Ray's answer differs (Kubernetes and PyTorch already answered)
+    out = sh("panels/03_meet_the_layers/who_owns_what.py", env=E, keep=[r"^\\[Ray\\]"] if ENABLE_TRAINIUM else None)
 """)
-md("**Expect:** `kubectl` now reports real allocatable `nvidia.com/gpu` and `aws.amazon.com/neuron`, from the device plugins rather than the EC2 catalog.")
+md("**Expect:** `[Kubernetes]` lines with real allocatable devices from the device plugins (`{'aws.amazon.com/neuron': '1'}` on the trn2 node), the `[PyTorch]` model line, then `[Ray] 2 node(s), workers available: … neuron_cores=4` and `SUCCESS`.")
 
 # =============================================================================== 4
 panel_header(4, "Kubernetes Sets the Table", "what a managed control plane looks like from inside: health checks pass, "
@@ -254,7 +294,7 @@ md("**Expect:** `/readyz` checks including etcd, API server IPs on port 443, **n
 # =============================================================================== 5
 panel_header(5, "On AWS, EKS Runs the Brain", "that on real AWS the control plane is an endpoint, and the node groups "
              "you own are real Auto Scaling groups of EC2 instances.")
-py('out = sh("panels/05_eks_runs_the_brain/eks_brain.sh", env=E)')
+py('out = sh("panels/05_eks_runs_the_brain/eks_brain.sh", env={**E, "CLUSTER_CONFIG": str(aws.STATE / "cluster.yaml")})')
 py("""
 import boto3
 ec2 = boto3.Session(profile_name=PROFILE, region_name=REGION).client("ec2")
@@ -312,11 +352,39 @@ md("**Real IAM at work:** the workers wrote to S3 with the `ray-s3` service acco
 
 # =============================================================================== 8
 panel_header(8, "Ray's Two Tools: Tasks & Actors", "the same stateless/stateful split, on real pods.")
-gpu_cell("8", 'out = aws.job(S, ["python", "panels/08_tasks_and_actors/tasks_and_actors.py"], keep=[r"^\\[(task|actor)\\]", "SUCCESS"])')
+py("""
+# CPU only: Trainium-only runs use ray-trn, otherwise ray-gpu.
+out = aws.job(S, ["python", "panels/08_tasks_and_actors/tasks_and_actors.py"], address=GPU_ADDR if ENABLE_GPU else TRN_ADDR,
+              keep=[r"^\\[(task|actor)\\]", "SUCCESS"])
+""")
+md("**Expect:** `[task]` lines that keep no state between calls, `[actor]` lines whose counter grows, and a restarted actor starting over; then `SUCCESS`. On Trainium: not run on hardware yet.")
 
 # =============================================================================== 9
-panel_header(9, "Ray Serve Takes It Live", "Serve replicas loading panel 7's checkpoint from real S3, and autoscaling under load.")
-gpu_cell("9", """
+panel_header(9, "Ray Serve Takes It Live", "Serve replicas loading the fine-tuned checkpoint from real S3, and "
+             "autoscaling under load: on NeuronCores (panel 12's model) and, with GPUs, on the GPU cluster (panel 7's).")
+md("""
+#### ▶️ Serving on Trainium (the trn2 node that trained it)
+Each replica asks Ray for `neuron_cores: 1`, the resource Ray Train asked for in panel 12, so training and serving
+share one node and one scheduler. A replica pins the core Ray gave it, then compiles the model's graph once, at
+start-up. Every request is padded to the same length, so later requests reuse that graph and replicas the autoscaler
+adds load it from the pod's NEFF cache.
+""")
+py("""
+if ENABLE_TRAINIUM:
+    if "TRN_CKPT" not in globals():   # panel 12 ran in Part 1 (another kernel): its newest checkpoint from S3
+        TRN_CKPT = aws.latest_checkpoint(S, "trn-results/")
+        print("checkpoint from panel 12:", TRN_CKPT)
+    out = aws.job(S, ["python", "panels/09_ray_serve_takes_it_live/serve_chat.py", "--device", "neuron"],
+                  address=TRN_ADDR, env_vars={"MODEL_URI": TRN_CKPT}, keep=[r"^\\[serve\\]", r"^SUCCESS"])
+else:
+    print("ENABLE_TRAINIUM is False: Trainium serving skipped")
+""")
+md("**Expect:** `[serve] cluster has neuron_cores=4; each replica takes 1`, a `graph ready in …s` line per replica (the first compiles; minutes, not seconds), `one chat -> replica … on neuron:0 <core>`, then `answered by 2 replica(s)` on different cores, and `SUCCESS`. The reply is gibberish-ish: panel 12 trains 3 steps.")
+md("#### ▶️ Serving on GPUs (panel 7's checkpoint)")
+gpu_cell("9 (GPU half)", """
+if "CKPT" not in globals():   # panel 7 ran in Part 1 (another kernel): take its newest checkpoint from S3
+    CKPT = aws.latest_checkpoint(S)
+    print("checkpoint from panel 7:", CKPT)
 out = aws.job(S, ["python", "panels/09_ray_serve_takes_it_live/serve_chat.py"], env_vars={"MODEL_URI": CKPT},
                   keep=[r"^\\[serve\\]", r"^SUCCESS"])
 """)
@@ -328,7 +396,8 @@ py('out = sh(["panels/10_engine_inside_the_replica/serve_llm_engine.py", "--engi
 md("""
 To run the engine itself on this cluster, apply `panels/10_engine_inside_the_replica/rayservice.yaml` with its image set
 to the AWS Ray Serve LLM DLC (`public.ecr.aws/deep-learning-containers/ray:serve-llm-cuda-*`) and a model you can
-download. It's not automated here (model choice, size and licence are yours).
+download. It's not automated here (model choice, size and licence are yours). On **Trainium** the engine is vLLM with
+its Neuron backend: [Part 3](part-3-neuron-explorer.ipynb) runs it on the trn2 node to profile it.
 """)
 
 # =============================================================================== 11
@@ -347,11 +416,7 @@ else:
 md("**Expect (DIY):** the hang-detection registration warns that there's no HyperPod agent, because this is plain EKS. On HyperPod it registers, and hangs show up in CloudWatch.")
 
 # =============================================================================== 12
-panel_header(12, "The Muscle Underneath", "the same loop on real `cuda/nccl`, and Ray Train on real Trainium2 NeuronCores.")
-gpu_cell("12 (cuda/nccl half)", """
-out = aws.job(S, ["torchrun", "--nproc-per-node", "2", "panels/12_the_muscle_underneath/device_agnostic_train.py"],
-                  entrypoint_num_gpus=2, keep=[r"\\[cuda", r"SUCCESS"])
-""")
+panel_header(12, "The Muscle Underneath", "Ray Train on real Trainium2 NeuronCores, and (with GPUs) the same loop on real `cuda/nccl`.")
 md("""
 #### ▶️ Ray on real Trainium
 Ray Train asks for `neuron_cores`. On Trainium the workers use the native TorchNeuron device and the `neuron`
@@ -362,11 +427,18 @@ if ENABLE_TRAINIUM:
     out = aws.job(S, ["python", "panels/12_the_muscle_underneath/ray_on_trainium.py", "--num-workers", str(TRN_CORES),
                           "--cores-per-worker", "1", "--storage-path", f"s3://{S.bucket}/trn-results"],
                       address=TRN_ADDR, keep=[r"^\\[ray\\]", r"\\[trainium\\]", r"SUCCESS"])
+    TRN_CKPT = aws.latest_checkpoint(S, "trn-results/")
+    print("model for panel 9 (Part 2):", TRN_CKPT)
     sh(["kubectl", "get", "nodes", "-l", "role=trn-worker", "-o",
         "custom-columns=NODE:.metadata.name,TYPE:.metadata.labels.node\\\\.kubernetes\\\\.io/instance-type,"
         "NEURON:.status.allocatable.aws\\\\.amazon\\\\.com/neuron"], env=E, check=False)
 """)
 md("**Expect (ran 2026-12-08):** `[ray] cluster has neuron_cores=4; asking for 4 workers x 1 cores`, four `RayTrainWorker`s on the trn2 node (world ranks 0–3), `[trainium] worker 1: NEURON_RT_VISIBLE_CORES=1 device=neuron:1 ... loss=…`, then `SUCCESS` (~1 min).")
+md("#### ▶️ The same loop on GPUs (`cuda/nccl`)")
+gpu_cell("12 (cuda/nccl half)", """
+out = aws.job(S, ["torchrun", "--nproc-per-node", "2", "panels/12_the_muscle_underneath/device_agnostic_train.py"],
+                  entrypoint_num_gpus=2, keep=[r"\\[cuda", r"SUCCESS"])
+""")
 
 # =============================================================================== 13
 panel_header(13, "The Whole Stack, Together", "the real metrics that Grafana (or the HyperPod dashboards) would read.")
@@ -380,18 +452,24 @@ for name, port in [(n, p) for n, p, on in (("ray-gpu", 8080, ENABLE_GPU), ("ray-
     fams = ["ray_node_cpu_utilization", "ray_node_gpus_utilization", "ray_tasks", "ray_actors",
             "ray_serve_deployment_request_counter_total"]
     print(f"{name}: " + ", ".join(f"{f}={sum(l.startswith(f) for l in m.splitlines())}" for f in fams))
-print("dashboards: http://127.0.0.1:8265 (GPU cluster), http://127.0.0.1:8266 (Trainium cluster)")
+print("dashboards:", ", ".join(u for u, on in (("http://127.0.0.1:8266 (Trainium cluster)", ENABLE_TRAINIUM),
+                                               ("http://127.0.0.1:8265 (GPU cluster)", ENABLE_GPU)) if on))
 print("cost so far:", aws.elapsed_cost(), f"at ≈ ${PRE['hourly_usd']:.2f}/h")
 """)
 md("For a persistent setup, install the Prometheus operator and apply `panels/13_the_whole_stack/podmonitor.yaml`. HyperPod does this for you (panel 11).")
 
 # =============================================================================== teardown
+SECTION = "teardown"
 md("""
 ---
 ## Tear down (stops the billing)
 Deletes the RayClusters, then `eksctl delete cluster` (node groups, VPC, IRSA role and the CloudFormation stacks),
 then the S3 bucket, and lists anything still around. Takes ~10–15 min. It's safe to re-run, and it also
 works from a fresh kernel after running only the Settings cells.
+
+> **Done with the series?** `TEARDOWN_AT_END = False` by default, so the cluster is still up here and the next part's
+> *Create* reuses it in a minute instead of building a new one in ~30 (Part 2 also finds panel 12's checkpoint in S3).
+> In the last part you run, set `TEARDOWN_AT_END = True` (or run `aws.teardown(S)`) to stop the billing.
 """)
 py("""
 if TEARDOWN_AT_END:
@@ -402,19 +480,44 @@ else:
 """)
 
 
-def build() -> nbf.NotebookNode:
+def build(part: int) -> nbf.NotebookNode:
+    """Part ``part``: its title, the shared prelude, its panels in order, then Tear down."""
+    P = PARTS[part]
+    by_section: dict = {}
+    for sec, c in cells:
+        by_section.setdefault(sec, []).append(c)
+    missing = [n for n in P["panels"] if n not in by_section]
+    assert not missing, f"part {part}: no cells for panels {missing}"
+    nums = ", ".join(map(str, P["panels"]))
+    title = nbf.v4.new_markdown_cell(
+        f"# {story.TITLE}\n## Part {part} · {P['name']}\n{series_nav(part)}\n\n{P['intro']}\n\n"
+        f"Panels {nums}, each run on a real Amazon EKS cluster with AWS Trainium2 and, optionally, NVIDIA GPU nodes. "
+        f"Every part creates the cluster or **reuses it if it's already up**, and ends with *Tear down*.")
     nb = nbf.v4.new_notebook()
-    nb.cells = cells
+    nb.cells = [title, *by_section["prelude"], *(c for n in P["panels"] for c in by_section[n]), *by_section["teardown"]]
     nb.metadata = {"kernelspec": {"name": "comic-ray", "display_name": "Python 3.12 (comic-ray venv)", "language": "python"},
-                   "language_info": {"name": "python"}, "title": "Who Really Runs Your Training Job? (real AWS)"}
+                   "language_info": {"name": "python"}, "title": f"{story.TITLE} Part {part}: {P['name']}"}
     return nb
 
 
-def main() -> int:
-    nb = build()
-    nbf.validate(nb)
-    nbf.write(nb, NB)
-    print(f"wrote {NB.relative_to(ROOT)} ({sum(c.cell_type == 'code' for c in nb.cells)} code cells, not executed)")
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    from tools.nb_outputs import carry_outputs
+    ap = argparse.ArgumentParser(description="Write the part notebooks, keeping the outputs of unchanged cells.")
+    ap.add_argument("--outputs-from", type=Path, action="append", default=[],
+                    help="also take outputs from this executed notebook (e.g. an older run copy); repeatable")
+    ap.add_argument("--clear-outputs", action="store_true", help="write the notebooks without any outputs")
+    a = ap.parse_args(argv)
+    placed = {n for P in PARTS.values() for n in P["panels"]}
+    assert placed == set(story.PANELS), f"panels in no part: {set(story.PANELS) - placed}"
+    for part in PARTS:
+        nb = build(part)
+        kept = 0 if a.clear_outputs else carry_outputs(nb, NB[part], *a.outputs_from)
+        nbf.validate(nb)
+        nbf.write(nb, NB[part])
+        print(f"wrote {NB[part].relative_to(ROOT)} ({sum(c.cell_type == 'code' for c in nb.cells)} code cells, "
+              f"outputs kept for {kept})")
     return 0
 
 

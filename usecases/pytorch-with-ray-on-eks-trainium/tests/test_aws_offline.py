@@ -7,6 +7,7 @@ the KubeRay v1.4.0 CRD schema and eksctl's own JSON schema.
 """
 
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -90,20 +91,34 @@ def test_real_env_drops_ambient_aws_settings_and_your_default_kubeconfig(monkeyp
     assert e["AWS_PROFILE"] == "someone" and e["KUBECONFIG"].endswith(".state/aws/kubeconfig")
 
 
-def test_real_notebook_in_sync_and_gated():
+def _builder():
     import importlib.util
     spec = importlib.util.spec_from_file_location("brn", ROOT / "tools" / "build_notebook.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    want = [c.source for c in mod.build().cells]
-    have = [c.source for c in nbformat.read(ROOT / "who-really-runs-your-training-job.ipynb", 4).cells]
+    return mod
+
+
+def _part_cells(code_only=True):
+    """Every cell source of the Part 1 and Part 2 notebooks, as committed (Settings at their safe values)."""
+    from tools.redact_notebook import safe_settings
+    return [safe_settings(c.source) for part in (1, 2)
+            for c in nbformat.read(ROOT / _builder().PARTS[part]["file"], 4).cells
+            if c.cell_type == "code" or not code_only]
+
+
+@pytest.mark.parametrize("part", [1, 2])
+def test_part_notebooks_in_sync_and_gated(part):
+    from tools.redact_notebook import safe_settings
+    mod = _builder()
+    want = [c.source for c in mod.build(part).cells]
+    have = [safe_settings(c.source) for c in nbformat.read(ROOT / mod.PARTS[part]["file"], 4).cells]
     assert have == want, "stale: run python tools/build_notebook.py"
     src = "\n".join(want)
-    # ships safe: PROFILE="default" only reads (preflight); nothing is created without both gates below
-    assert 'CREATE_CLUSTER   = False' in src and 'CONFIRM_ACCOUNT  = ""' in src and 'PROFILE          = "default"' in src
+    # ships runnable: Run All creates (or reuses) the cluster and leaves it up for the next part
+    assert 'CREATE_CLUSTER   = True ' in src and 'TEARDOWN_AT_END  = False' in src and "CONFIRM_ACCOUNT" not in src and 'PROFILE          = "default"' in src
     create = next(c for c in want if "aws.create_cluster(S)" in c)
     assert create.index("assert CREATE_CLUSTER") < create.index("create_cluster(S)")
-    assert "CONFIRM_ACCOUNT == PRE" in create
 
 
 def test_preflight_refuses_a_region_without_a_shared_az(pre):
@@ -127,6 +142,32 @@ def test_trn_nodes_get_the_neuron_ami_not_eksctls_guess(pre):
     ngs = {g["name"]: g for g in aws.cluster_config(s, p)["managedNodeGroups"]}
     assert ngs["trn-workers"]["ami"] == "ami-0neuron0000000000" and ngs["trn-workers"]["amiFamily"] == "AmazonLinux2023"
     assert "ami" not in ngs["system"] and "ami" not in ngs["gpu-workers"]
+
+
+def test_trainium_cluster_can_serve_too(pre):
+    """Panel 9 runs Serve replicas on ray-trn: its pods install ray[serve], like ray-gpu's."""
+    s, p = pre()
+    rc = aws.raycluster_trn(s, p)["spec"]
+    for spec in (rc["headGroupSpec"], rc["workerGroupSpecs"][0]):
+        assert "ray[default,train,serve]==" in spec["template"]["spec"]["containers"][0]["args"][0]
+
+
+def test_create_recreates_pods_of_a_raycluster_whose_spec_changed(monkeypatch, tmp_path):
+    """KubeRay leaves running pods on the old template: an `apply` that says `configured` deletes them."""
+    calls = []
+    def fake_run(s, cmd, **kw):
+        calls.append(cmd)
+        return "raycluster.ray.io/ray-trn configured" if cmd[:2] == ["kubectl", "apply"] else ""
+    monkeypatch.setattr(aws, "run", fake_run)
+    monkeypatch.setattr(aws, "_wait_pods_ready", lambda s, rc: calls.append(["ready", rc]))
+    monkeypatch.setattr(aws, "STATE", tmp_path)
+    aws.apply_rayclusters(aws.Settings(profile="p"), [("ray-trn", "raycluster-trn.yaml")])
+    assert ["kubectl", "delete", "pods", "-l", "ray.io/cluster=ray-trn", "--wait=true"] in calls
+    assert calls[-1] == ["ready", "ray-trn"]
+    calls.clear()                                   # unchanged spec: the running pods are left alone
+    monkeypatch.setattr(aws, "run", lambda s, cmd, **kw: calls.append(cmd) or "raycluster.ray.io/ray-trn unchanged")
+    aws.apply_rayclusters(aws.Settings(profile="p"), [("ray-trn", "raycluster-trn.yaml")])
+    assert not any("delete" in c for c in calls) and ["ready", "ray-trn"] not in calls
 
 
 def test_workers_wait_for_the_head_without_ray_in_their_image(pre):
@@ -157,22 +198,47 @@ def test_job_targets_the_cluster_it_was_given(monkeypatch, tmp_path):
         return "Job 'x' succeeded\nSUCCESS"
     import comic.run
     monkeypatch.setattr(comic.run, "sh", fake_sh)
+    monkeypatch.setattr(aws, "_answers", lambda port: True)
     aws.job(aws.Settings(profile="p", bucket="b"), ["python", "x.py"], address="http://127.0.0.1:8266")
     assert seen["env"]["RAY_ADDRESS"] == seen["env"]["RAY_API_SERVER_ADDRESS"] == "http://127.0.0.1:8266"
     assert seen["cmd"][seen["cmd"].index("--address") + 1] == "http://127.0.0.1:8266"
 
 
-def test_real_notebook_is_trainium_only_and_skips_gpu_panels():
+def test_job_restarts_a_dead_port_forward_and_shows_why_it_failed(monkeypatch, tmp_path):
+    """kubectl port-forward dies quietly; job() restarts it. A failure prints the unfiltered tail, not just keep= lines."""
+    import pytest
+    import comic.run
+    monkeypatch.setattr(aws, "STATE", tmp_path)
+    monkeypatch.setattr(aws, "_answers", lambda port: False)
+    restarted = []
+    monkeypatch.setattr(aws, "port_forward", lambda s, rc, ports: restarted.append((rc, ports)))
+    monkeypatch.setitem(aws._FORWARDS, 8266, ("ray-trn", {8266: 8265, 8081: 8080}))
+    monkeypatch.setattr(comic.run, "sh", lambda cmd, env, **kw: "Traceback ...\nImportError: no module named x")
+    with pytest.raises(RuntimeError, match="ImportError: no module named x"):
+        aws.job(aws.Settings(profile="p", bucket="b"), ["python", "x.py"], address="http://127.0.0.1:8266")
+    assert restarted == [("ray-trn", {8266: 8265, 8081: 8080})]
+    with pytest.raises(RuntimeError, match="re-run the port-forward cell"):        # never forwarded in this kernel
+        aws.job(aws.Settings(profile="p", bucket="b"), ["python", "x.py"], address="http://127.0.0.1:9999")
+
+
+def test_part_notebooks_are_trainium_only_and_skip_gpu_panels():
     """Defaults = the Trainium path that ran on AWS; every GPU-only cell prints a skip note instead of failing."""
     import ast
-    cells = [c.source for c in nbformat.read(ROOT / "who-really-runs-your-training-job.ipynb", 4).cells
-             if c.cell_type == "code"]
+    cells = _part_cells()
     for src in cells:
         ast.parse(src)                                                    # the re-indented cells still parse
     settings = next(c for c in cells if "ENABLE_GPU       =" in c)
     assert "ENABLE_GPU       = False" in settings and 'REGION           = "ap-southeast-4"' in settings
     gpu_markers = ("GPUS_PER_NODE)", "TOTAL_GPUS)", "--use-gpu", '"ray-gpu"},', "entrypoint_num_gpus=2",
-                   "02_ml_engineer_logs_in", "08_tasks_and_actors", "09_ray_serve")
+                   '{"MODEL_URI": CKPT}')
+    for panel in ("02_ml_engineer_logs_in", "03_meet_the_layers", "08_tasks_and_actors"):   # no GPU needed: ray-trn
+        src = next(c for c in cells if panel in c)
+        assert "TRN_ADDR" in src and not src.startswith("if not ENABLE_GPU:"), src[:200]
+    # Part 2 serves on Trainium by default: panel 12's checkpoint, on ray-trn, replicas on NeuronCores
+    serve = next(c for c in cells if '"--device", "neuron"' in c)
+    assert serve.startswith("if ENABLE_TRAINIUM:") and "address=TRN_ADDR" in serve and '"trn-results/"' in serve
+    train = next(c for c in cells if "ray_on_trainium.py" in c)
+    assert train.index("aws.job(") < train.index('TRN_CKPT = aws.latest_checkpoint(S, "trn-results/")')
     for src in cells:
         if any(m in src for m in gpu_markers) and "port_forward" not in src:
             assert src.startswith("if not ENABLE_GPU:\n    gpu_skipped("), src[:200]
@@ -183,11 +249,9 @@ def test_every_sh_call_in_the_notebook_passes_env():
     """comic.run.sh needs env= (the real account's env): a cell without it fails mid-run with a TypeError."""
     import ast
     import importlib.util
-    spec = importlib.util.spec_from_file_location("brn", ROOT / "tools" / "build_notebook.py")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    mod = _builder()
     missing = []
-    for cell in mod.build().cells:
+    for cell in (c for part in mod.PARTS for c in mod.build(part).cells):
         if cell.cell_type != "code":
             continue
         for node in ast.walk(ast.parse(cell.source)):
@@ -195,3 +259,13 @@ def test_every_sh_call_in_the_notebook_passes_env():
                     and not any(k.arg == "env" for k in node.keywords):
                 missing.append(ast.get_source_segment(cell.source, node)[:100])
     assert not missing, missing
+
+
+def test_series_splits_the_panels_by_topic():
+    """Part 1 = training (1-8, 11, 12), Part 2 = inference (9, 10, 13): every panel exactly once, in that order."""
+    mod = _builder()
+    assert mod.PARTS[1]["panels"] == [1, 2, 3, 4, 5, 6, 7, 8, 11, 12] and mod.PARTS[2]["panels"] == [9, 10, 13]
+    for part, P in mod.PARTS.items():
+        heads = [int(m) for c in nbformat.read(ROOT / P["file"], 4).cells
+                 for m in re.findall(r"^---\n## (\d+) · ", c.source)]
+        assert heads == P["panels"], (part, heads)

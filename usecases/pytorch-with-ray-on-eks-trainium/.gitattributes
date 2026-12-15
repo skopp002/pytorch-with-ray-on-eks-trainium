@@ -1,0 +1,3 @@
+# Notebooks are committed with their outputs, redacted on the way in (account ids, ARNs, endpoints, ...):
+# tools/redact_notebook.py runs as a git clean filter. Set it up once per clone: tools/setup_git_redaction.sh
+*.ipynb filter=nbredact

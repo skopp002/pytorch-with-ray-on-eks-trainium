@@ -1,6 +1,6 @@
 """The AWS driver: the same panels on a real EKS cluster with GPU and Trainium nodes. BILLABLE.
 
-Used by who-really-runs-your-training-job.ipynb (the notebook). Everything here runs against YOUR account
+Used by part-1-training.ipynb and part-2-inference.ipynb. Everything here runs against YOUR account
 through the AWS profile you name; nothing is created until you call ``create_cluster``,
 and ``teardown`` deletes all of it.
 
@@ -409,7 +409,7 @@ def raycluster_trn(s: Settings, pre: dict) -> dict:
     extra = {"aws.amazon.com/neuron": str(devices)}
     if n > 1 and _efa(it) > 1:
         extra["vpc.amazonaws.com/efa"] = str(_efa(it))
-    pkgs = f"'ray[default,train]=={RAY_VERSION}' boto3"
+    pkgs = f"'ray[default,train,serve]=={RAY_VERSION}' boto3"     # serve: panel 9 serves on the NeuronCores too
     worker_env = [{"name": "NEURON_LOGICAL_NC_CONFIG", "value": str(LNC)},
                   {"name": "TORCH_DEVICE_BACKEND_AUTOLOAD", "value": "1"},
                   {"name": "RAY_EXPERIMENTAL_NOSET_NEURON_RT_VISIBLE_CORES", "value": "1"},
@@ -446,8 +446,11 @@ def write_manifests(s: Settings, pre: dict) -> dict:
         (STATE / name).write_text(yaml.safe_dump(doc, sort_keys=False))
     for stale in {"raycluster-gpu.yaml", "raycluster-trn.yaml"} - set(files):   # disabled now: drop the old file
         (STATE / stale).unlink(missing_ok=True)
-    (STATE / "settings.json").write_text(json.dumps({**s.__dict__, "account": pre["account"],
-                                                     "created_at": None}, indent=2))
+    f = STATE / "settings.json"
+    old = json.loads(f.read_text()) if f.exists() else {}
+    same = all(old.get(k) == v for k, v in (("cluster", s.cluster), ("region", s.region), ("account", pre["account"])))
+    f.write_text(json.dumps({**s.__dict__, "account": pre["account"],      # a re-run preflight keeps the clock running
+                             "created_at": old.get("created_at") if same else None}, indent=2))
     return {k: STATE / k for k in files}
 
 
@@ -469,6 +472,9 @@ def create_cluster(s: Settings) -> None:
     if exists == "ACTIVE":
         print(f"cluster {s.cluster} already ACTIVE: reusing it")
         run(s, ["aws", "eks", "update-kubeconfig", "--name", s.cluster, "--kubeconfig", kcfg])
+        since = run(s, ["aws", "eks", "describe-cluster", "--name", s.cluster, "--query", "cluster.createdAt",
+                        "--output", "text"], check=False, quiet=True).strip()
+        _mark_created(since)
     else:
         _mark_created()
         # eksctl's own Neuron device plugin only matches trn1*/trn2.48xlarge/trn2u (not trn2.3xlarge) and
@@ -481,17 +487,22 @@ def create_cluster(s: Settings) -> None:
             "--version", KUBERAY_VERSION, "--wait", "--kubeconfig", kcfg, *KUBERAY_ENV])
     wanted = [(r, f) for k, r, f in (("gpu", "ray-gpu", "raycluster-gpu.yaml"), ("trn", "ray-trn", "raycluster-trn.yaml"))
               if k in s.groups]                    # only what's enabled NOW, never a file left by an earlier run
-    for _, f in wanted:
-        run(s, ["kubectl", "apply", "-f", str(STATE / f)])
-    for rc, _ in wanted:
-        run(s, ["kubectl", "wait", "--for=condition=RayClusterProvisioned", f"raycluster/{rc}", "--timeout=40m"])
+    apply_rayclusters(s, wanted)
     run(s, ["kubectl", "get", "rayclusters,pods", "-o", "wide"])
 
 
-def _mark_created() -> None:
+def _mark_created(since: str = "") -> None:
+    """Record when billing started: now, or an existing cluster's EKS createdAt (ISO 8601) if it's being reused."""
+    import datetime as dt
     f = STATE / "settings.json"
     d = json.loads(f.read_text())
-    d["created_at"] = time.time()
+    if since:
+        try:
+            d["created_at"] = dt.datetime.fromisoformat(since.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            d.setdefault("created_at", None)
+    elif not d.get("created_at"):
+        d["created_at"] = time.time()
     f.write_text(json.dumps(d, indent=2))
 
 
@@ -541,8 +552,22 @@ def wait_device_plugins(s: Settings, timeout_s: int = 900) -> None:
 _PF = STATE / "port-forwards.json"
 
 
+_FORWARDS: dict[int, tuple[str, dict[int, int]]] = {}   # local port -> (raycluster, ports): to restart a dead forward
+
+
+def _answers(port: int) -> bool:
+    import urllib.request
+    try:
+        urllib.request.urlopen(f"http://127.0.0.1:{port}/api/version", timeout=2)
+        return True
+    except Exception:
+        return False
+
+
 def port_forward(s: Settings, raycluster: str, ports: dict[int, int]) -> None:
     """kubectl port-forward svc/<raycluster>-head-svc local:remote ... in the background."""
+    for local in ports:
+        _FORWARDS[local] = (raycluster, ports)
     args = [f"{local}:{remote}" for local, remote in ports.items()]
     p = subprocess.Popen(["kubectl", "port-forward", f"svc/{raycluster}-head-svc", *args], env=env(s),
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
@@ -586,10 +611,57 @@ def job(s: Settings, entrypoint: list[str], *, address: str = "http://127.0.0.1:
     # RAY_ADDRESS beats --address in the Ray CLI, and env() points it at the GPU cluster (8265): without this a
     # Trainium job went to 8265 (refused, or worse, the wrong cluster).
     e = {**env(s), "RAY_ADDRESS": address, "RAY_API_SERVER_ADDRESS": address}
+    # kubectl port-forward dies quietly (head pod restarted, connection idle or dropped): restart it, don't fail.
+    port = int(address.rsplit(":", 1)[1].strip("/"))
+    if not _answers(port):
+        if port not in _FORWARDS:
+            raise RuntimeError(f"nothing answers on {address}: re-run the port-forward cell (after Create)")
+        print(f"port-forward on 127.0.0.1:{port} is down: restarting it")
+        port_forward(s, *_FORWARDS[port])
     out = sh(cmd + ["--", *entrypoint], env=e, keep=keep, check=False, timeout=7200)
     if check and ("succeeded" not in out or "SUCCESS" not in out):
-        raise RuntimeError("job did not succeed; see the output above")
+        tail = "\n".join(out.splitlines()[-30:])
+        raise RuntimeError(f"job did not succeed. Last lines of its full output:\n{tail}")
     return out
+
+
+def apply_rayclusters(s: Settings, wanted: list[tuple[str, str]]) -> None:
+    """kubectl apply each (raycluster, manifest file) and wait until it's up. A reused cluster whose spec changed (e.g.
+    new pip packages) gets its pods recreated: KubeRay doesn't roll running pods when the template changes."""
+    changed = [rc for rc, f in wanted if " configured" in run(s, ["kubectl", "apply", "-f", str(STATE / f)])]
+    for rc in changed:
+        print(f"{rc}: spec changed, recreating its pods")
+        run(s, ["kubectl", "delete", "pods", "-l", f"ray.io/cluster={rc}", "--wait=true"])
+    for rc, _ in wanted:
+        run(s, ["kubectl", "wait", "--for=condition=RayClusterProvisioned", f"raycluster/{rc}", "--timeout=40m"])
+    for rc in changed:
+        _wait_pods_ready(s, rc)
+
+
+def _wait_pods_ready(s: Settings, rc: str, timeout: int = 2400) -> None:
+    """Every pod of RayCluster ``rc`` Running and Ready (after they were recreated; pip install takes minutes)."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        pods = json.loads(run(s, ["kubectl", "get", "pods", "-l", f"ray.io/cluster={rc}", "-o", "json"],
+                              quiet=True))["items"]
+        ready = [all(c.get("ready") for c in p["status"].get("containerStatuses") or [{}]) for p in pods]
+        if pods and all(ready) and all(p["metadata"].get("deletionTimestamp") is None for p in pods):
+            print(f"{rc}: {len(pods)} pods ready")
+            return
+        time.sleep(15)
+    raise RuntimeError(f"{rc}: pods not ready after {timeout // 60} min (kubectl get pods -l ray.io/cluster={rc})")
+
+
+def latest_checkpoint(s: Settings, prefix: str = "ray-results/") -> str:
+    """The newest Ray Train checkpoint under s3://<bucket>/<prefix>: panel 7's (ray-results/) or panel 12's
+    (trn-results/), for panel 9 in another kernel."""
+    objs = [o for page in _boto(s, "s3").get_paginator("list_objects_v2").paginate(Bucket=s.bucket, Prefix=prefix)
+            for o in page.get("Contents", []) if o["Key"].endswith("/state.pt") and "/checkpoint_" in o["Key"]]
+    if not objs:
+        panel = 12 if prefix.startswith("trn") else 7
+        raise RuntimeError(f"no checkpoint under s3://{s.bucket}/{prefix}: run panel {panel} (Part 1) first")
+    newest = max(objs, key=lambda o: o["LastModified"])
+    return f"s3://{s.bucket}/{newest['Key'].rsplit('/', 1)[0]}"
 
 
 def elapsed_cost() -> str:
@@ -621,6 +693,9 @@ def teardown(s: Settings, *, delete_bucket: bool = True) -> None:
             print(f"deleted s3://{s.bucket}")
         except Exception as e:
             print(f"bucket: {type(e).__name__}: {e}")
+    f = STATE / "settings.json"
+    if f.exists():                          # the cluster is gone: stop the "up N h" clock for the next Create
+        f.write_text(json.dumps({**json.loads(f.read_text()), "created_at": None}, indent=2))
     leftovers(s)
 
 

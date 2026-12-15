@@ -9,7 +9,7 @@ spec_dir: usecases/pytorch-with-ray-on-eks-trainium/specs  # one spec per panel:
 issue_param: panel                                         # issue field -> specs/<panel>-*.md
 scope:                                                     # a panel-07 issue may touch only these
   per_panel: ["panels/{panel}_*/**", "tests/test_offline.py", "specs/{panel}-*.md"]
-  shared: ["comic/**", "tools/**", "README.md", "who-really-runs-your-training-job.ipynb"]
+  shared: ["comic/**", "tools/**", "README.md", "part-*.ipynb"]
   never: [".state/**", "venv/**", ".venv/**", "../../docs/misc/**"]
 
 test_env:

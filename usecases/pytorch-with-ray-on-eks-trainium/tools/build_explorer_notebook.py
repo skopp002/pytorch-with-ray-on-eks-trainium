@@ -1,8 +1,8 @@
-"""Build neuron-explorer-supplement.ipynb: Neuron Explorer on the comic's Trainium node (billable cluster).
+"""Build part-3-neuron-explorer.ipynb (the series' Part 3): Neuron Explorer on the Trainium node (billable cluster).
 
     python tools/build_explorer_notebook.py        # writes the notebook, never executes it
 
-A supplement to who-really-runs-your-training-job.ipynb: it uses the EKS cluster that notebook created (it creates
+It uses the EKS cluster Part 1 or Part 2 created (it creates
 no AWS resources), runs a Neuron Explorer viewer in a pod, and profiles (A) panel 12's Ray Train step on Trainium
 and, opt-in, (B) panel 10's model served by vLLM-Neuron. Driver code: comic/explorer.py, comic/neuron_profile.py.
 """
@@ -15,7 +15,8 @@ from pathlib import Path
 import nbformat as nbf
 
 ROOT = Path(__file__).resolve().parent.parent
-NB = ROOT / "neuron-explorer-supplement.ipynb"
+sys.path.insert(0, str(ROOT))
+NB = ROOT / "part-3-neuron-explorer.ipynb"
 cells: list = []
 
 
@@ -32,20 +33,10 @@ def py(s: str, hide: bool = False) -> None:
 
 
 # =============================================================================== intro
-py("""
-# Kernel check: this notebook needs the use case's venv (ray, boto3, yaml).
-import os, sys
-from pathlib import Path
-here = next((p for p in [Path.cwd(), *Path.cwd().parents] if (p / "comic" / "explorer.py").exists()), None)
-assert here, f"Open this notebook from usecases/pytorch-with-ray-on-eks-trainium (cwd is {Path.cwd()})"
-os.chdir(here); sys.path.insert(0, str(here))
-missing = [m for m in ("ray", "boto3", "yaml") if __import__("importlib.util").util.find_spec(m) is None]
-assert not missing, (f"Wrong kernel: {sys.executable} has no {missing}. Select Kernel -> 'Python 3.12 (comic-ray venv)' "
-                     f"or the interpreter {here / 'venv' / 'bin' / 'python'} (README: Setup).")
-""", hide=True)
 md("""
-# Supplement · How efficient is it on the NeuronCores? — Neuron Explorer
-### A companion to *who-really-runs-your-training-job.ipynb*, on the same EKS cluster
+# Who Really Runs Your Training Job?
+## Part 3 · How efficiently does it use the NeuronCores? Neuron Explorer
+[Part 1 · Training](part-1-training.ipynb) · [Part 2 · Inference](part-2-inference.ipynb) · **Part 3 · Neuron Explorer** (this notebook)
 
 Panel 12 shows that Ray **places** work on Trainium2 NeuronCores. This notebook asks how well that work **uses**
 them, with [Neuron Explorer](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/tools/neuron-explorer/index.html),
@@ -57,36 +48,50 @@ device, DMA or collectives.
 | Part | What runs on the trn2 node | How it's captured | Status |
 |---|---|---|---|
 | **A · training step** | panel 12's `ray_on_trainium.py --profile-dir`: Ray Train, TorchNeuron, FSDP2 | `torch.profiler` + `NeuronConfig` (rank 0, after warm-up) | not run on hardware yet |
-| **B · inference** (opt-in) | panel 10's model (`Qwen/Qwen2.5-0.5B-Instruct`) served by **vLLM-Neuron** in a Pod | vLLM's `/start_profile` + `/stop_profile`: one prefill and one steady-state decode capture | not run on hardware yet, needs your vLLM-Neuron image |
+| **B · inference** | panel 10's model (`Qwen/Qwen2.5-0.5B-Instruct`) served by **vLLM-Neuron** (AWS's SDK 2.34 DLC) in a Pod | vLLM's `/start_profile` + `/stop_profile`: one prefill and one steady-state decode capture | not run on hardware yet |
+
+Both parts run by default and land in **one viewer**: *train-step*, *vllm-prefill* and *vllm-decode* side by side.
 
 > **Is this the right tool?** For "how efficient is my model on the NeuronCores", yes: Neuron Explorer reads the
 > hardware's own counters. It is **not** a serving benchmark (TTFT, inter-token latency, requests/s; use
 > `vllm bench serve` or Ray Serve's metrics), and it **can't see GPUs**: the GPU path of panels 9 and 10 needs
 > Nsight / the PyTorch profiler instead. Part B moves inference onto Trainium so there is something to profile.
 
-**Before you start:** run the main notebook through *Create the cluster* with `ENABLE_TRAINIUM = True` (the defaults).
+**Before you start:** run Part 1 (or Part 2) through *Create the cluster* with `ENABLE_TRAINIUM = True` (the defaults; `TEARDOWN_AT_END = False` keeps it up).
 This notebook reads the cluster from `.state/aws/settings.json` and the private kubeconfig, creates **no AWS resources**,
-and only adds pods to the cluster. It is billed as the cluster is, so stop when you're done: *Clean up* below, then the
-main notebook's *Tear down*.
+and only adds pods to the cluster. It is billed as the cluster is, so stop when you're done: *Clean up* below, then
+*Tear down* (the last section: set `TEARDOWN_AT_END = True`, or run `aws.teardown(S)`).
 
 **The viewer.** `neuron-explorer view` serves a UI (port 3001) and an API (port 3002) on **localhost only**. Here it
 runs in a pod on the system node, and `kubectl port-forward` plays the role of the docs' SSH tunnel: open
 http://127.0.0.1:3001 on your laptop. Both ports must be forwarded, or the page loads with no data.
 """)
+py("""
+# Kernel check: this notebook needs the use case's venv (ray, boto3, yaml).
+import os, sys
+from pathlib import Path
+here = next((p for p in [Path.cwd(), *Path.cwd().parents] if (p / "comic" / "explorer.py").exists()), None)
+assert here, f"Open this notebook from usecases/pytorch-with-ray-on-eks-trainium (cwd is {Path.cwd()})"
+os.chdir(here); sys.path.insert(0, str(here))
+missing = [m for m in ("ray", "boto3", "yaml") if __import__("importlib.util").util.find_spec(m) is None]
+assert not missing, (f"Wrong kernel: {sys.executable} has no {missing}. Select Kernel -> 'Python 3.12 (comic-ray venv)' "
+                     f"or the interpreter {here / 'venv' / 'bin' / 'python'} (README: Setup).")
+""", hide=True)
 
 md("## 0 · Settings (edit these)")
 py("""
-PROFILE               = "default"  # AWS CLI profile; "" = the one saved when the main notebook created the cluster
+PROFILE               = "default"  # AWS CLI profile; "" = the one saved when Part 1 / Part 2 created the cluster
+TEARDOWN_AT_END       = False      # True = after Clean up, delete the whole cluster (the last part of the series)
+TEARDOWN_EXPLORER     = False      # True = Clean up deletes the Neuron Explorer viewer too; False = it stays up
 RUN_TRAINING_PROFILE  = True     # Part A: panel 12's training step
 PROFILE_STEPS         = 3        # steps recorded, after panel 12's 3 warm-up steps (the compile happens there)
 
-RUN_INFERENCE_PROFILE = False    # Part B: set True to serve with vLLM-Neuron on the trn2 node (frees the Ray workers)
-VLLM_IMAGE            = ""       # a vLLM-Neuron image for Neuron SDK 2.34, e.g. from public.ecr.aws/neuron
-                                 # (pytorch-inference-vllm-neuronx), or your own build. Not pinned here: pick yours.
-MODEL                 = "Qwen/Qwen2.5-0.5B-Instruct"   # panel 10's default MODEL_SOURCE (small, ungated)
-TENSOR_PARALLEL       = 1        # logical NeuronCores per model copy (trn2.3xlarge has 4 at LNC=2)
+RUN_INFERENCE_PROFILE = True     # Part B: serve with vLLM-Neuron on the trn2 node (frees the Ray workers until Clean up)
+VLLM_IMAGE            = "public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04"
+                                 # AWS's vLLM-Neuron DLC for Neuron SDK 2.34 (the training image's SDK); or your own build
+MODEL                 = "Qwen/Qwen2.5-0.5B-Instruct"   # panel 10's default MODEL_SOURCE (small, ungated); any you can download
+TENSOR_PARALLEL       = 1        # NeuronCores per model copy (trn2.3xlarge has 4 at LNC=2)
 BATCH                 = 8        # concurrent requests in the decode capture (= --max-num-seqs)
-DOWNLOAD_PROFILES     = False    # also copy the captures to .state/aws/profiles/ on this laptop
 """)
 py("""
 import json, re, subprocess
@@ -95,16 +100,15 @@ from comic.run import sh
 
 saved = aws.STATE / "settings.json"
 assert saved.exists() and (aws.STATE / "kubeconfig").exists(), (
-    "No cluster from the main notebook: run who-really-runs-your-training-job.ipynb through 'Create the cluster' first.")
+    "No cluster yet: run part-1-training.ipynb (or part 2) through 'Create the cluster' first.")
 d = json.loads(saved.read_text())
-assert d.get("created_at"), "settings.json is there but the main notebook hasn't created the cluster (Create cell) yet."
 if PROFILE and PROFILE != d["profile"]:
     print(f"⚠️ PROFILE={PROFILE!r}, but the cluster was created with {d['profile']!r}: set PROFILE = {d['profile']!r} "
-          "(or \"\") if the next cell can't find it.")
+          "(or \\"\\") if the next cell can't find it.")
 S = aws.Settings(profile=PROFILE or d["profile"], region=d["region"], cluster=d["cluster"], size=d["size"],
                  enable_gpu=d["enable_gpu"], enable_trainium=d["enable_trainium"], spot=d["spot"],
                  node_az=d.get("node_az"), bucket=d.get("bucket"))
-assert "trn" in S.groups, "the main notebook's cluster has no Trainium node group (ENABLE_TRAINIUM = False)"
+assert "trn" in S.groups, "the cluster has no Trainium node group (Part 1 ran with ENABLE_TRAINIUM = False)"
 E = aws.env(S)
 who = subprocess.run(["aws", "sts", "get-caller-identity", "--profile", S.profile, "--output", "text",
                       "--query", "Account"], capture_output=True, text=True)
@@ -112,6 +116,10 @@ if who.returncode:
     raise RuntimeError(f"profile {S.profile!r} can't authenticate: {who.stderr.strip()[:300]}\\n"
                        f"Run in a terminal:  aws sso login --profile {S.profile}, then re-run this cell.")
 assert who.stdout.strip() == d["account"], f"profile {S.profile} is account {who.stdout.strip()}, the cluster is in {d['account']}"
+status = subprocess.run(["aws", "eks", "describe-cluster", "--name", S.cluster, "--region", S.region, "--profile", S.profile,
+                         "--query", "cluster.status", "--output", "text"], capture_output=True, text=True).stdout.strip()
+assert status == "ACTIVE", (f"cluster {S.cluster} in {S.region} is {status or 'not found'}: run Part 1 "
+                            "through 'Create the cluster' first.")
 print(f"cluster {S.cluster} in {S.region}, account {d['account']}; node groups {S.groups}")
 sh(["kubectl", "get", "raycluster", "ray-trn"], env=E, check=False)
 """)
@@ -163,7 +171,7 @@ md("""
 **Expect:** panel 12's lines, then
 `[profile] pod=ray-trn-trn-workers-… dir=/tmp/neuron-profiles/train/rank0 steps=3 files={'*.ntff': 1+, '*.neff': 1+, 'ntrace.pb': 1, …} complete=True`
 and `SUCCESS`. If `complete=False`: no `*.neff` means the NEFF cache wasn't copied (`TORCH_NEURONX_NEFF_CACHE_DIR` is set on
-the workers by the main notebook's RayCluster). No `*.ntff` means the device profile didn't start (look at the worker log
+the workers by Part 1's RayCluster). No `*.ntff` means the device profile didn't start (look at the worker log
 for `NeuronConfig`).
 """)
 py("""
@@ -185,7 +193,7 @@ md("""
 # =============================================================================== B
 md("""
 ---
-## B · Profile inference: panel 10's model on vLLM-Neuron (opt-in)
+## B · Profile inference: panel 10's model on vLLM-Neuron
 Panel 10 serves with vLLM on **GPUs**, which Neuron Explorer can't see. Here the same model is served by **vLLM-Neuron**
 (the Neuron backend plugin for vLLM) in a Pod on the trn2 node. The Pod uses this method from the Neuron agentic
 development skill
@@ -202,7 +210,7 @@ back. The first start downloads the model and compiles the NEFFs, so allow 10 to
 """)
 py("""
 if not RUN_INFERENCE_PROFILE:
-    print("RUN_INFERENCE_PROFILE is False: skipped (set it True and VLLM_IMAGE in Settings)")
+    print("RUN_INFERENCE_PROFILE is False: skipped")
 else:
     assert VLLM_IMAGE, "set VLLM_IMAGE in Settings: a vLLM-Neuron image for Neuron SDK 2.34"
     explorer.scale_trn_workers(S, 0)
@@ -255,30 +263,41 @@ co-located, not on a laptop driving EKS. On a trn2 dev box:
 pip install --upgrade neuron-agentic-development --extra-index-url https://pip.repos.neuron.amazonaws.com
 deploy-neuron-agentic-development-to-claude      # or: deploy-neuron-agentic-development-to-kiro
 ```
-Then copy the captures over (`DOWNLOAD_PROFILES = True` below puts them on this laptop first) and ask, for example,
+Every capture is also on this laptop, in `.state/aws/profiles/<name>/` (the cell below lists them). Copy one over and ask, for example,
 *"analyze the vLLM-Neuron decode profile in ./vllm-decode"*.
 """)
 py("""
-if DOWNLOAD_PROFILES:
-    dst = aws.STATE / "profiles"; dst.mkdir(parents=True, exist_ok=True)
-    tar = subprocess.run(["kubectl", "exec", explorer.VIEWER, "--", "tar", "czf", "-", "-C", explorer.PROFILES, "."],
-                         env=E, capture_output=True, check=True).stdout
-    subprocess.run(["tar", "xzf", "-", "-C", str(dst)], input=tar, check=True)
-    print(f"{len(tar) / 1e6:.1f} MB -> {dst}:", sorted(p.name for p in dst.iterdir()))
-else:
-    print("DOWNLOAD_PROFILES is False: the captures stay in the viewer pod")
+for d in sorted((aws.STATE / "profiles").glob("*")):   # copy_profile keeps a local copy of every capture
+    files = [f for f in d.rglob("*") if f.is_file()]
+    print(f"{d}: {len(files)} files, {sum(f.stat().st_size for f in files) / 1e6:.1f} MB")
 """)
 
 # =============================================================================== clean up
 md("""
 ---
-## Clean up (the cluster keeps billing until the main notebook's *Tear down*)
-Deletes the viewer and vLLM pods (and the captures inside them; download them first if you want to keep them), and gives
-`ray-trn` its workers back so the main notebook's panel 12 runs again.
+## Clean up
+Deletes the vLLM pod and gives `ray-trn` its workers back so Part 1's panel 12 runs again. With `TEARDOWN_EXPLORER = False`
+(the default) the **Neuron Explorer viewer stays up** at http://127.0.0.1:3001/; `True` deletes it too. The captures
+stay on this laptop either way, in `.state/aws/profiles/`.
 """)
 py("""
-explorer.cleanup(S, TRN_WORKERS)      # also stops this notebook's viewer/vLLM port-forwards (not the main one's)
-print("done. To stop the billing: the main notebook's 'Tear down' section.")
+explorer.cleanup(S, TRN_WORKERS, teardown_viewer=TEARDOWN_EXPLORER)   # stops only this notebook's port-forwards
+""")
+md("""
+Viewer gone (deleted, or this kernel restarted and lost its port-forward)? `explorer.restore_viewer(S)` starts a new
+one, loads every capture from `.state/aws/profiles/` into it, and forwards http://127.0.0.1:3001/ again. No re-profiling.
+""")
+md("""
+---
+## Tear down (stops the billing)
+The same *Tear down* as Parts 1 and 2: RayClusters, `eksctl delete cluster`, the S3 bucket, then a list of anything left.
+""")
+py("""
+if TEARDOWN_AT_END:
+    aws.teardown(S, delete_bucket=True)
+else:
+    print("TEARDOWN_AT_END is False: the cluster is still running and billing. Run aws.teardown(S) when done.")
+    aws.leftovers(S)
 """)
 
 
@@ -286,15 +305,24 @@ def build() -> nbf.NotebookNode:
     nb = nbf.v4.new_notebook()
     nb.cells = cells
     nb.metadata = {"kernelspec": {"name": "comic-ray", "display_name": "Python 3.12 (comic-ray venv)", "language": "python"},
-                   "language_info": {"name": "python"}, "title": "Neuron Explorer supplement"}
+                   "language_info": {"name": "python"}, "title": "Who Really Runs Your Training Job? Part 3: Neuron Explorer"}
     return nb
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    from tools.nb_outputs import carry_outputs
+    ap = argparse.ArgumentParser(description="Write Part 3, keeping the outputs of unchanged cells.")
+    ap.add_argument("--outputs-from", type=Path, action="append", default=[],
+                    help="also take outputs from this executed notebook; repeatable")
+    ap.add_argument("--clear-outputs", action="store_true", help="write the notebook without any outputs")
+    a = ap.parse_args(argv)
     nb = build()
+    kept = 0 if a.clear_outputs else carry_outputs(nb, NB, *a.outputs_from)
     nbf.validate(nb)
     nbf.write(nb, NB)
-    print(f"wrote {NB.relative_to(ROOT)} ({sum(c.cell_type == 'code' for c in nb.cells)} code cells, not executed)")
+    print(f"wrote {NB.relative_to(ROOT)} ({sum(c.cell_type == 'code' for c in nb.cells)} code cells, outputs kept for {kept})")
     return 0
 
 

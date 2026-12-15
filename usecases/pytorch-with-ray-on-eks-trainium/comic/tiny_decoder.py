@@ -66,12 +66,17 @@ class TinyDecoder(nn.Module):
         return F.cross_entropy(logits[:, :-1].reshape(-1, VOCAB_SIZE), labels[:, 1:].reshape(-1))
 
     @torch.no_grad()
-    def generate(self, ids: list[int], max_new_tokens=40, temperature=0.8) -> list[int]:
+    def generate(self, ids: list[int], max_new_tokens=40, temperature=0.8, device=None,
+                 fixed_len: bool = False) -> list[int]:
+        """Sample ``max_new_tokens`` bytes. ``fixed_len`` right-pads every step to ``max_len`` so the model always sees
+        one shape: a compiled backend (Neuron) builds one graph instead of one per length. The causal mask keeps the
+        padding out of the real positions, so the tokens are the same as without padding."""
         self.eval()
         out = list(ids)
         for _ in range(max_new_tokens):
-            x = torch.tensor([out[-self.max_len:]])
-            logits = self(x)[0, -1] / max(temperature, 1e-5)
+            ctx = out[-self.max_len:]
+            x = torch.tensor([ctx + [0] * (self.max_len - len(ctx)) if fixed_len else ctx], device=device)
+            logits = self(x)[0, len(ctx) - 1].float().cpu() / max(temperature, 1e-5)   # sample on the host
             out.append(int(torch.multinomial(F.softmax(logits, -1), 1)))
         return out[len(ids):]
 
