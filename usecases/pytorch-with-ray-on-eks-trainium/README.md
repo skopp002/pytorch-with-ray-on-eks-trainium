@@ -128,4 +128,4 @@ tools/                                   notebook builders, manifest validator, 
 ```
 Edit the builders, not the `.ipynb` files, then run `python tools/build_notebook.py`.
 
-Built with Claude Opus 5.5 in Claude Code.
+MIT-0 licensed ([LICENSE](LICENSE)). Built with Claude Opus 5.5 in Claude Code.
