@@ -38,7 +38,6 @@ BLOCK = [
                 re.I), "internal host"),
     (re.compile(r"\bErgo\b|board[- ]agent|board-driven|AgentCore", re.I), "board-agent reference"),
     (re.compile(r"docs/misc"), "private docs path"),
-    (re.compile(r"medium\.com", re.I), "blog link (blog details stay out of git)"),
     (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|gh[opsu]_[A-Za-z0-9]{30,}|glpat-|"
                 r"secret_access_key\s*[=:]\s*['\"]?[A-Za-z0-9/+]{40}", re.I), "credential"),
 ]
@@ -76,7 +75,9 @@ def scan(files: dict[str, bytes]) -> list[str]:
             continue
         text = data.decode("utf-8", "replace")
         for n, line in enumerate(text.splitlines(), 1):
-            for rx, why in BLOCK:
+            if rel != "README.md" and re.search(r"medium\.com", line, re.I):
+                problems.append(f"{rel}:{n}: Medium link outside README.md: {line.strip()[:120]}")   # README may link the
+            for rx, why in BLOCK:                                                                       # published post
                 if rx.search(line if why != "credential" else
                              re.sub("|".join(DOCUMENTED_KEYS), "", line)):
                     problems.append(f"{rel}:{n}: {why}: {line.strip()[:120]}")
