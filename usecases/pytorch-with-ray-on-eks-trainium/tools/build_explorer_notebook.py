@@ -52,6 +52,11 @@ device, DMA or collectives.
 
 Both parts run by default and land in **one viewer**: *train-step*, *vllm-prefill* and *vllm-decode* side by side.
 
+> **A sample, not a load test.** Part A profiles the tiny decoder (≈0.9 M parameters, 256 tokens per step), which
+> barely loads a Trainium2 chip: expect HBM utilization around 0.5 % and an MFU near zero. That shows *how* to capture
+> and read a profile, not what a tuned workload looks like. The README's *Why the NeuronCores look idle* section lists
+> the model sizes, batch sizes and tensor parallelism that make a real load test.
+
 > **Is this the right tool?** For "how efficient is my model on the NeuronCores", yes: Neuron Explorer reads the
 > hardware's own counters. It is **not** a serving benchmark (TTFT, inter-token latency, requests/s; use
 > `vllm bench serve` or Ray Serve's metrics), and it **can't see GPUs**: the GPU path of panels 9 and 10 needs

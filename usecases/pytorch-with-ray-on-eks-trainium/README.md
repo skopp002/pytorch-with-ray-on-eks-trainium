@@ -11,6 +11,12 @@ One storyline runs through it: fine-tune a small customer-support decoder with *
 worker crash), checkpoint it to **S3**, serve it with **Ray Serve** (autoscaling under load), and ask
 **Kubernetes/EKS**, **SageMaker HyperPod**, **PyTorch** and the **GPU/Trainium** layer what each one owns.
 
+> **A sample, not a benchmark.** This repo shows how to *set up* PyTorch with Ray on EKS with Trainium, and how to use
+> Neuron Explorer on it, end to end on real AWS. The model is deliberately tiny (≈0.9 M parameters, 4 × 64 tokens
+> per step), so it runs in minutes for a few dollars, and it barely loads a Trainium2 chip: Neuron Explorer shows the
+> NeuronCores mostly idle. That's expected. [What it takes to load the chip](#why-the-neuroncores-look-idle-and-what-would-load-them)
+> explains which model sizes, batch sizes and parallelism turn this into a real load test.
+
 The series has three parts, one notebook each. They share one EKS cluster in **your AWS account** (billable): each
 part creates it, or reuses it if it's already up, and ends with *Tear down*.
 
@@ -87,6 +93,12 @@ the NEFFs, so the first run takes longer.
 
 ![Ray dashboard jobs: panels 2, 8 and 12 succeeded](screenshots/Trn-Ray-Jobs.png)
 
+**Neuron Explorer → Overall Summary** (*train-step*, Part 3). The hardware counters for panel 12's profiled steps:
+HBM bandwidth utilization (`Hbm Hbu/Mbu Estimated Percent`) **≈ 0.5 %**, DMA engines active **0.26 %** of the time,
+327 MiB read from HBM in the 715 ms window. The chip is almost idle: see the next section for why.
+
+![Neuron Explorer overall summary: HBM utilization about 0.5 percent](screenshots/Neuron-Explorer-overview.png)
+
 **Neuron Explorer → System Timeline** (*train-step*, Part 3). Rank 0's profiled steps from panel 12: framework
 (`torch.profiler`) events on the host above, the device timeline of the same steps below. The gaps between events are
 time the NeuronCore waited on the host.
@@ -99,6 +111,46 @@ TensorMatrix, Vector, Scalar and GpSimd engine rows. Hover an instruction for it
 billions of parameters, which is what the *Summary* tab's MFU says too.
 
 ![Neuron Explorer device timeline: engine rows and a MATMUL instruction](screenshots/NeuronExplorer-2.png)
+
+## Why the NeuronCores look idle, and what would load them
+
+**Why it's idle.** The workload is sized to prove the plumbing, not to fill the hardware:
+
+| | This sample | One trn2.3xlarge |
+|---|---|---|
+| Model | `TinyDecoder`: 4 layers, `d_model` 128, ≈ 0.9 M parameters (≈ 3.4 MiB in FP32) | 1 Trainium2 chip, 96 GiB HBM |
+| Work per training step | 4 sequences × 64 tokens = 256 tokens, ≈ 1.4 GFLOP | hundreds of TFLOPS (BF16): microseconds of math |
+| Split | FSDP2 over 4 logical NeuronCores: ≈ 0.22 M parameters each | each core's Tensor Engine is a 128 × 128 systolic array |
+| Precision | FP32 | the Tensor Engine is fastest in BF16 / FP8 |
+
+So each step is a few microseconds of matrix math surrounded by kernel launches, DMA setup and Python: the device trace
+is mostly empty, MFU rounds to zero and HBM utilization is ≈ 0.5 %. Inference with the same model is lighter still
+(one sequence, no backward pass). **The size of the training data doesn't change this**: more data means more steps,
+not a busier step. Utilization comes from how much work *each step* hands the chip.
+
+**What would load it.** Neuron Explorer becomes an optimization tool once a step is big enough to be limited by
+compute or memory bandwidth rather than overhead. Typical starting points:
+
+| Knob | Sample | Real load test (training) | Real load test (inference) |
+|---|---|---|---|
+| Model | 0.9 M params | 1 B–8 B dense (e.g. Llama 3.x), hidden size ≥ 2048 | 8 B on a trn2.3xlarge; 70 B on trn2.48xlarge |
+| Tokens per step | 256 | sequence 2 K–8 K × micro-batch 1–4 per core; grad accumulation to a global batch of ~0.5–4 M tokens | prefill: prompts of 2 K–8 K tokens; decode: 32–128+ sequences in flight |
+| Parallelism | FSDP2 over 4 cores | tensor parallel (TP) 8–32 inside a trn2.48xlarge (NeuronLink), FSDP / ZeRO-1 data parallel across nodes (EFA); pipeline parallel above ~70 B | TP 4 for 8 B on one chip; TP 32–64 for 70 B |
+| Precision | FP32 | BF16 (FP8 where supported) | BF16 / FP8 weights |
+| Instance | 1 × trn2.3xlarge | trn2.48xlarge (16 chips, 64 logical cores), several with EFA | trn2.3xlarge → trn2.48xlarge |
+| Library | plain PyTorch + TorchNeuron | NeuronX Distributed Training (NxD) or Optimum Neuron | vLLM-Neuron (Part 3, Part B) |
+| Load | 3 profiled steps | profile after warm-up, at steady state, with the input pipeline (e.g. FSx for Lustre) keeping up | `vllm bench serve` with concurrency ≥ batch, realistic input/output lengths, for minutes |
+
+**What to look for then:**
+* **Training**: MFU in the tens of percent on the *Summary*; `nc_exec_running` back to back in the *System Timeline*
+  (gaps = the core waiting on the host or the data loader); collectives overlapping compute rather than between steps.
+* **Prefill**: compute-bound, so MFU is the number to raise (longer prompts, bigger TP groups).
+* **Decode**: memory-bound, so watch **HBM MBU**: high MBU with low MFU means raise the batch (`BATCH`, vLLM's
+  `max_num_seqs`), not the core count. KV-cache memory grows with batch × context, which caps both.
+
+Part 3's settings map onto these knobs: `MODEL`, `TENSOR_PARALLEL` and `BATCH` for inference. For training, scale
+`TinyDecoder` (`d_model`, `n_layers`) and `batch()` in `comic/tiny_decoder.py`, or swap in a real model with NxD, and
+use `SIZE = "comic"` (trn2.48xlarge) for the multi-chip parallelism.
 
 ## The panels
 
