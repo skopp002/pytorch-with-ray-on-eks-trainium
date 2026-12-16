@@ -236,7 +236,10 @@ def vllm_pod(s: aws.Settings, pre: dict, image: str, model: str = MODEL, tp: int
                 "env": [{"name": "NEURON_LOGICAL_NC_CONFIG", "value": str(aws.LNC)},
                         {"name": "HF_HOME", "value": "/models"},
                         # workers get time to flush their trace buffers on stop (else zero-byte .pb files)
-                        {"name": "VLLM_NEURON_WORKER_TERMINATION_TIMEOUT", "value": "60"}],
+                        {"name": "VLLM_NEURON_WORKER_TERMINATION_TIMEOUT", "value": "60"},
+                        # vLLM-Neuron pins CPUs near the node's EFA NICs, and fails at start when the pod has none
+                        # ("No EFA device found ... set NEURON_SKIP_EFA_AFFINITY=1"). One node, no EFA requested.
+                        {"name": "NEURON_SKIP_EFA_AFFINITY", "value": "1"}],
                 "ports": [{"containerPort": 8000, "name": "http"}],
                 # first start downloads the model and compiles the NEFFs: give it up to 45 min
                 "startupProbe": {"httpGet": {"path": "/health", "port": 8000}, "periodSeconds": 15,
@@ -250,6 +253,8 @@ def vllm_pod(s: aws.Settings, pre: dict, image: str, model: str = MODEL, tp: int
 
 
 def vllm_up(s: aws.Settings, doc: dict, timeout_s: int = 2700) -> None:
+    # A pod's spec is immutable and an exited one never turns Ready: replace any earlier vLLM pod, don't apply over it.
+    _kubectl(s, "delete", "pod", VLLM, "--ignore-not-found", "--wait=true", quiet=False, check=False)
     _apply(s, doc)
     out = _kubectl(s, "wait", "--for=condition=Ready", f"pod/{VLLM}", f"--timeout={timeout_s}s", check=False)
     if "condition met" not in out:

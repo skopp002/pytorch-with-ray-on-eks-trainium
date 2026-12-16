@@ -84,6 +84,9 @@ def test_vllm_pod_takes_the_whole_trainium_node_and_mounts_the_profiler(pre):
     assert prof["profiler"] == "cuda" and prof["max_iterations"] >= 2      # < 2: empty collectives table
     extra = json.loads(args[args.index("--additional-config") + 1])
     assert extra["neuron_profiler"]["output_dir"].startswith(explorer.PROFILES)
+    env = {e["name"]: e["value"] for e in c["env"]}
+    assert env["NEURON_SKIP_EFA_AFFINITY"] == "1"        # no EFA in the pod: vLLM-Neuron's affinity step fails without it
+    assert "vpc.amazonaws.com/efa" not in c["resources"]["requests"]
     try:
         explorer.vllm_pod(s, p, "x", tp=cores + 1)
         raise AssertionError("tp > cores should be refused")
@@ -157,3 +160,12 @@ def test_restore_viewer_reloads_the_laptop_copies(monkeypatch, tmp_path):
     assert explorer.restore_viewer(aws.Settings(profile="p")) == ["train", "vllm-decode"]
     assert done == ["up", ("upload", "train"), ("ingest", "train"), ("upload", "vllm-decode"),
                     ("ingest", "vllm-decode"), "forward"]
+
+
+def test_vllm_up_replaces_an_earlier_pod(monkeypatch):
+    """A failed vllm-neuron pod stays in Error; applying over it changes nothing (or fails: pod specs are immutable)."""
+    calls = []
+    monkeypatch.setattr(explorer, "_kubectl", lambda s, *a, **kw: calls.append(a) or "condition met")
+    monkeypatch.setattr(explorer, "_apply", lambda s, doc: calls.append(("apply",)))
+    explorer.vllm_up(aws.Settings(profile="p"), {})
+    assert calls[0] == ("delete", "pod", explorer.VLLM, "--ignore-not-found", "--wait=true") and calls[1] == ("apply",)
