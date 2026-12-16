@@ -8,6 +8,8 @@ rel=${here#"$top"}; rel=${rel#/}
 script="${rel:+$rel/}tools/redact_notebook.py"
 git -C "$top" config filter.nbredact.clean "python3 $script"
 git -C "$top" config filter.nbredact.required true      # a failing filter stops `git add` instead of storing secrets
+git -C "$top" config filter.nbredact.smudge cat           # checkout/archive: stored notebooks are already redacted.
+                                                          # A required filter needs both directions, or git archive fails.
 echo "nbredact: git add now stores notebooks through $script"
 # Re-stage notebooks already in the index so they go through the filter too.
 git -C "$top" ls-files -z -- "${rel:+$rel/}*.ipynb" | xargs -0 -r git -C "$top" add --renormalize --

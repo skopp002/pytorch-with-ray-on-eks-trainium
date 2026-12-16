@@ -29,8 +29,10 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
-# Public, documented account ids: AWS's documentation placeholder and the AWS Neuron DLC registry.
-ALLOWED_ACCOUNTS = {"111122223333", "763104351884"}
+# Public, documented account ids: AWS's documentation placeholders (tests use them as fake values) and the AWS
+# Neuron DLC registry.
+ALLOWED_ACCOUNTS = {"111122223333", "123456789012", "444455556666", "763104351884"}
+DOCUMENTED_KEYS = {"AKIAIOSFODNN7EXAMPLE"}        # AWS's documented example access key id
 BLOCK = [
     (re.compile(r"aws\.dev|gitlab|a2z\.com|midway|isengard|corp\.amazon|\b(?:w|code|quip-amazon|sim|t)\.amazon\.com",
                 re.I), "internal host"),
@@ -74,7 +76,8 @@ def scan(files: dict[str, bytes]) -> list[str]:
         text = data.decode("utf-8", "replace")
         for n, line in enumerate(text.splitlines(), 1):
             for rx, why in BLOCK:
-                if rx.search(line):
+                if rx.search(line if why != "credential" else
+                             re.sub("|".join(DOCUMENTED_KEYS), "", line)):
                     problems.append(f"{rel}:{n}: {why}: {line.strip()[:120]}")
             for acct in re.findall(r"(?<![\d.])\d{12}(?![\d.])", line):
                 if acct not in ALLOWED_ACCOUNTS:

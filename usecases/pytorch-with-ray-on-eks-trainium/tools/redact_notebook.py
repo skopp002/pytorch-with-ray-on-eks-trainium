@@ -5,10 +5,12 @@
     python3 tools/redact_notebook.py --in-place run.ipynb
 
 Standard library only, so git can run it with any python3. Your working copy keeps the real values; what git stores
-(and therefore GitLab, and the GitHub copy) is redacted:
+(and therefore every remote, including the public copy) is redacted:
 
 * the Settings cells go back to the builders' defaults: ``CREATE_CLUSTER = True``, ``TEARDOWN_AT_END = False``,
   ``PROFILE = "default"``, ``HYPERPOD_CLUSTER = ""``;
+* absolute paths into this use case become ``~/pytorch-with-ray-on-eks-trainium/...`` (where a reader's clone is),
+  so the published notebooks don't name the repository the copy was made from;
 * everywhere (outputs, tracebacks, cell sources): AWS account ids (-> AWS's documentation id 111122223333), IAM
   user/role/session names in ARNs, AWS CLI profile names other than default, the EKS endpoint and OIDC ids, EC2/VPC resource ids, access keys, e-mail addresses,
   and your home directory.
@@ -31,6 +33,9 @@ _SETTING = [(re.compile(rf'^({name}\s*=\s*)("[^"\n]*"|\'[^\'\n]*\'|True|False|-?
             for name, safe in SETTINGS]
 
 _TEXT = [
+    # before the home-directory rule: /Users/<anyone>/<any dirs>/pytorch-with-ray-on-eks-trainium -> ~/<that name>
+    (re.compile(r"(?:/Users|/home)/[^/\s\"']+(?:/[^/\s\"']+)*?/(pytorch-with-ray-on-eks-trainium)(?=[/\s\"',:)]|$)"),
+     r"~/\1"),
     (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), "<access-key>"),
     (re.compile(r"(?i)(aws_secret_access_key|aws_session_token)(\s*[=:]\s*)['\"]?[A-Za-z0-9/+=]{16,}['\"]?"),
      r"\1\2<redacted>"),

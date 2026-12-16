@@ -57,7 +57,7 @@ def test_redaction_masks_identifying_values_and_resets_settings():
     from tools.redact_notebook import PUBLIC_ACCOUNTS, redact
     out = ("profile    : acme-admin -> arn:aws:sts::123456789012:assumed-role/AdminRole/jdoe@example.com\n"
            "https://0123456789ABCDEF0123456789ABCDEF.gr7.ap-southeast-4.eks.amazonaws.com i-0e6d55e1921527b70 "
-           "AKIAABCDEFGHIJKLMNOP /Users/jdoe/x 763104351884.dkr.ecr aws sso login --profile acme-admin\n")
+           "AKIAIOSFODNN7EXAMPLE /Users/jdoe/x 763104351884.dkr.ecr aws sso login --profile acme-admin\n")
     nb = {"cells": [{"cell_type": "code", "source": 'PROFILE          = "acme-admin"\nCREATE_CLUSTER   = False\nTEARDOWN_AT_END  = True\n'
                      'ACCOUNT          = "123456789012"\nif x:\n    PROFILE = os.environ["AWS_PROFILE"]',
                      "outputs": [{"output_type": "stream", "name": "stdout", "text": out},
@@ -66,7 +66,7 @@ def test_redaction_masks_identifying_values_and_resets_settings():
     c = redact(nb)["cells"][0]
     text = c["source"] + c["outputs"][0]["text"] + c["outputs"][1]["evalue"] + "".join(c["outputs"][1]["traceback"])
     for secret in ("123456789012", "acme-admin", "AdminRole", "jdoe", "0123456789ABCDEF", "i-0e6d55e1921527b70",
-                   "AKIAABCDEFGHIJKLMNOP"):
+                   "AKIAIOSFODNN7EXAMPLE"):
         assert secret not in text, secret
     assert 'CREATE_CLUSTER   = True' in c["source"] and 'TEARDOWN_AT_END  = False' in c["source"] and '"111122223333"' in c["source"]
     assert '    PROFILE = os.environ["AWS_PROFILE"]' in c["source"]        # code is left alone
@@ -156,7 +156,18 @@ def test_account_id_check_flags_your_account_anywhere_and_any_id_in_notebooks():
     mine, pre = {"123456789012"}, "usecases/x/"
     assert problems("usecases/x/README.md", "ok\nacct 123456789012\n", mine, pre) == ["usecases/x/README.md:2: your AWS account id"]
     assert problems("other/notes.md", "123456789012", mine, pre)                      # anywhere in the repo
-    assert problems("usecases/x/part-1.ipynb", '"arn:aws:iam::210987654321:role/x"', mine, pre)   # unfiltered notebook
+    assert problems("usecases/x/part-1.ipynb", '"arn:aws:iam::444455556666:role/x"', mine, pre)   # unfiltered notebook
     assert not problems("usecases/x/part-1.ipynb", "111122223333 763104351884.dkr.ecr", mine, pre)  # what the filter keeps
-    assert not problems("usecases/x/tests/t.py", "210987654321", mine, pre)          # other files: only your own ids
+    assert not problems("usecases/x/tests/t.py", "444455556666", mine, pre)          # other files: only your own ids
     assert "123456789012" not in "".join(problems("a.md", "123456789012", mine, pre))  # never prints the value
+
+
+def test_redaction_rewrites_paths_into_the_use_case():
+    """Absolute paths name the folders the repo sits in (the monorepo's name included): published as ~/<use case>."""
+    from tools.redact_notebook import redact_text
+    for raw in ("/Users/jdoe/workspace/some-monorepo/usecases/pytorch-with-ray-on-eks-trainium/.state/aws/kubeconfig",
+                "/home/u/pytorch-with-ray-on-eks-trainium/.state/aws/kubeconfig",
+                "/Users/<you>/w/x/pytorch-with-ray-on-eks-trainium/.state/aws/kubeconfig"):
+        assert redact_text(f"kubeconfig : {raw} (x)") == \
+            "kubeconfig : ~/pytorch-with-ray-on-eks-trainium/.state/aws/kubeconfig (x)", raw
+    assert redact_text("File /Users/jdoe/y.py") == "File /Users/<you>/y.py"          # other paths: just the user
