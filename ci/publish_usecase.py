@@ -38,6 +38,7 @@ BLOCK = [
                 re.I), "internal host"),
     (re.compile(r"\bErgo\b|board[- ]agent|board-driven|AgentCore", re.I), "board-agent reference"),
     (re.compile(r"docs/misc"), "private docs path"),
+    (re.compile(r"medium\.com", re.I), "blog link (blog details stay out of git)"),
     (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|gh[opsu]_[A-Za-z0-9]{30,}|glpat-|"
                 r"secret_access_key\s*[=:]\s*['\"]?[A-Za-z0-9/+]{40}", re.I), "credential"),
 ]

@@ -1,7 +1,6 @@
 # Who Really Runs Your Training Job? — PyTorch + Ray on EKS, HyperPod and Trainium
 
-Runnable companion to [**Who Really Runs Your Training Job?**](https://medium.com/@sunitakoppar/who-really-runs-your-training-job-cfd9d124a43f),
-a 13-panel tour of the distributed-training stack on AWS: Kubernetes allocates, PyTorch computes, Ray coordinates,
+A runnable, 13-panel comic tour of the distributed-training stack on AWS: Kubernetes allocates, PyTorch computes, Ray coordinates,
 and the accelerators do the math. Every panel is backed by a script that runs on a real Amazon EKS cluster with
 AWS Trainium2 and, optionally, NVIDIA GPU nodes.
 
